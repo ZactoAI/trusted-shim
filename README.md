@@ -136,3 +136,31 @@ Proof networks, receipts and ledgers in tests are orchestration doubles, not ZK
 proofs, and no test starts a prover. Other ignored tests need extra
 services: stock Trustee (`TRUSTEE_TEST_ENDPOINT`, run in CI) and a pinned
 OpenShell gateway binary (`OPENSHELL_GATEWAY_BINARY`).
+
+## Authority execution middleware
+
+`openshell.mandates` enables `attestx/authority-v2`. It requires an operator
+configured Authority URL and private token file, a pinned Authority public key,
+and the OpenShell extension JWT issuer, audience and pinned gateway key. Use
+`listen` with an IP/port; `tls_cert_file` and `tls_key_file` are required unless
+listening on loopback. Credentials are regular root/current-user owned files,
+mode 0600, and cannot be symlinks. Register the service under its exact name at
+the OpenShell gateway with HTTP hooks support, a 256 KiB payload bound and a
+sufficient request timeout (up to 30 seconds).
+
+Mandate launches carry `{issuer,owner,agent,names,protocol:2,
+required_capabilities:["http-mandates-v2"]}` outside the sandbox. The node resolves
+the authenticated supervisor's immutable sandbox ID through its private allocation
+journal; labels, request headers and display names cannot select the binding.
+Native policies must select this last, fail-closed stage for `include:["**"]`
+without exclusions. Every allowed outbound endpoint must inspect HTTP in enforce
+mode. Raw protocols, TLS passthrough, WebSocket upgrades and unsupported streams
+are refused. The normal Docker driver cannot run a mandate-bound launch.
+
+`runtime-mandates-v2` is advertised only while the middleware server is running.
+It uses `trusted-rail-execution` for atomic multi-mandate authorization, exclusive
+claims, durable receipts and observed response reporting. If dispatch or outcome
+is ambiguous, budget remains consumed and the request is not resent. An HTTP
+response is an observed result, not proof of settlement. This adds no TEE claim.
+The Authority backend must separately authorize the exact allocation/lease/node
+binding for the supplied credential; never give this token to the sandbox.

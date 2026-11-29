@@ -5,6 +5,9 @@
 use crate::{runtime::LaunchRequest, Error, Result};
 
 pub fn validate(request: &LaunchRequest) -> Result<()> {
+    if let Some(binding) = &request.mandates {
+        binding.validate().map_err(|_| Error::InvalidContract)?;
+    }
     if let Some(hash) = &request.access_policy_sha256 {
         if hash.len() != 64
             || !hash
@@ -19,7 +22,9 @@ pub fn validate(request: &LaunchRequest) -> Result<()> {
 
 pub fn requires_native(request: &LaunchRequest) -> bool {
     // Compatibility for already prepared envelopes and durable allocations.
-    request.access_policy_sha256.is_some() || request.driver == "openshell"
+    request.access_policy_sha256.is_some()
+        || request.mandates.is_some()
+        || request.driver == "openshell"
 }
 
 pub fn driver_bounds(request: &LaunchRequest) -> Result<()> {
@@ -34,7 +39,7 @@ pub fn native_policy(request: &LaunchRequest, actual_sha256: &str) -> Result<()>
     validate(request)?;
     match request.access_policy_sha256.as_deref() {
         Some(expected) if expected == actual_sha256 => Ok(()),
-        None if request.driver == "openshell" => Ok(()),
+        None if request.driver == "openshell" || request.mandates.is_some() => Ok(()),
         _ => Err(Error::Untrusted),
     }
 }

@@ -343,6 +343,12 @@ impl Daemon {
                 value["machine"] = json!(self.machine);
                 value["machine_config_sha256"] = json!(self.machine_config_sha256);
                 if let Some(native) = &self.openshell {
+                    if native.mandate_server.as_ref().is_some_and(|s| s.ready()) {
+                        value["features"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!("runtime-mandates-v2"));
+                    }
                     value["openshell_config_sha256"] = json!(native.configuration_sha256);
                     value["features"]
                         .as_array_mut()
@@ -676,10 +682,22 @@ pub async fn serve_configured(
     if config.openshell.is_none() && state.join("openshell.sqlite").exists() {
         return Err(Error::Ownership);
     }
-    let openshell = config
+    let mut openshell = config
         .openshell
         .map(|c| crate::openshell_daemon::OpenShellRuntime::open(state, node_id.clone(), c))
         .transpose()?;
+    if let Some(native) = &mut openshell {
+        if let Some(config) = native.mandate_config.take() {
+            native.mandate_server = Some(
+                crate::openshell::mandates::Server::bind(
+                    config,
+                    native.driver.clone(),
+                    stop.clone(),
+                )
+                .await?,
+            );
+        }
+    }
     let socket_path = state.join("control.sock");
     match std::fs::remove_file(&socket_path) {
         Ok(()) => {}

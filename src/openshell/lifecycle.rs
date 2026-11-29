@@ -110,6 +110,8 @@ struct Record {
     instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     services: Option<crate::openshell_services::AdmittedServices>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mandates: Option<trusted_rail_execution::LaunchBinding>,
 }
 
 /// The directory is node-private and durable across upgrades. Tombstones and
@@ -147,6 +149,11 @@ impl ManagedNativeDriver {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
              CREATE TABLE IF NOT EXISTS allocations(slot TEXT PRIMARY KEY, record TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS identities(id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL);",
+        ))?;
+        db(connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS mandate_receipts(
+            sandbox TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL,
+            PRIMARY KEY(sandbox,request));",
         ))?;
         File::open(&state)
             .and_then(|f| f.sync_all())
@@ -387,6 +394,7 @@ impl ManagedNativeDriver {
             phase: ProvisioningPhase::Authorizing,
             instance_id: None,
             services,
+            mandates: request.mandates.clone(),
         };
         // Idempotent and never consumes authority; upstream admission inspects
         // these volumes, so they must exist before native validation.
@@ -431,6 +439,65 @@ impl ManagedNativeDriver {
     /// Durable single-use journal for this node's native request-bound ingress.
     pub(crate) fn invocation_journal(&self) -> PathBuf {
         self.state.join("native-http-invocations.sqlite")
+    }
+
+    /// Resolve only the immutable sandbox ID authenticated by OpenShell's
+    /// extension JWT. Display names and workload headers confer no authority.
+    pub(crate) fn mandate_binding(&self, sandbox: &str) -> Result<trusted_rail_execution::Binding> {
+        let connection = self.connection.lock().map_err(|_| Error::Unavailable)?;
+        let record: Option<String> = db(connection
+            .query_row(
+                "SELECT record FROM allocations WHERE json_extract(record,'$.sandbox_id')=?1",
+                [sandbox],
+                |r| r.get(0),
+            )
+            .optional())?;
+        let record: Record =
+            serde_json::from_str(&record.ok_or(Error::Ownership)?).map_err(|_| Error::Untrusted)?;
+        if record.execution.node_id != self.node_id
+            || !matches!(
+                record.phase,
+                ProvisioningPhase::Dispatched | ProvisioningPhase::Created
+            )
+        {
+            return Err(Error::Ownership);
+        }
+        record
+            .mandates
+            .ok_or(Error::Untrusted)?
+            .bind(record.execution)
+            .map_err(|_| Error::InvalidContract)
+    }
+
+    pub(crate) fn remember_mandate(
+        &self,
+        sandbox: &str,
+        request: &str,
+        receipt: &trusted_rail_execution::Receipt,
+    ) -> Result<()> {
+        let body = serde_json::to_string(receipt).map_err(|_| Error::InvalidContract)?;
+        let connection = self.connection.lock().map_err(|_| Error::Unavailable)?;
+        db(connection.execute(
+            "INSERT INTO mandate_receipts VALUES(?1,?2,?3)",
+            params![sandbox, request, body],
+        ))?;
+        Ok(())
+    }
+
+    pub(crate) fn mandate_receipt(
+        &self,
+        sandbox: &str,
+        request: &str,
+    ) -> Result<trusted_rail_execution::Receipt> {
+        let connection = self.connection.lock().map_err(|_| Error::Unavailable)?;
+        let body: Option<String> = db(connection
+            .query_row(
+                "SELECT receipt FROM mandate_receipts WHERE sandbox=?1 AND request=?2",
+                params![sandbox, request],
+                |r| r.get(0),
+            )
+            .optional())?;
+        serde_json::from_str(&body.ok_or(Error::Ownership)?).map_err(|_| Error::Untrusted)
     }
     pub(crate) async fn network_lease(
         &self,
@@ -517,6 +584,7 @@ impl ManagedNativeDriver {
             sandbox_name: String::new(),
             workspace: crate::openshell_gateway::workspace_name(&execution.namespace),
             phase: ProvisioningPhase::Reserved,
+            mandates: None,
             instance_id: None,
             services: None,
         };

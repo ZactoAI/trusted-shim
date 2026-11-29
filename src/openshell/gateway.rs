@@ -105,6 +105,7 @@ impl GatewayLaunch {
         // This is the same initial native profile admitted at the node. No
         // unsupported request may silently turn into a weaker public API call.
         crate::access::native_policy(&launch, &deterministic_policy_hash(&policy))?;
+        crate::openshell::mandates::validate_policy(&launch, &policy)?;
         let attestation_valid = match (&launch.trust.attestation, &launch.trust.attestation_proof) {
             (AttestationRequirement::SkipNonTee, ProofRequirement::NotRequired) => true,
             (AttestationRequirement::Required { profile }, ProofRequirement::Required) => {

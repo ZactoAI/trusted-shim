@@ -7,6 +7,7 @@ pub mod daemon;
 pub(crate) mod data_plane;
 pub mod gateway;
 pub mod lifecycle;
+pub mod mandates;
 pub mod network;
 pub mod services;
 
@@ -137,6 +138,7 @@ impl NativeCreate {
         let spec = sandbox.spec.as_ref().ok_or(Error::InvalidContract)?;
         let template = spec.template.as_ref().ok_or(Error::InvalidContract)?;
         let policy = spec.policy.as_ref().ok_or(Error::InvalidContract)?;
+        mandates::validate_policy(request, policy)?;
         let limits = template.resources.as_ref().ok_or(Error::InvalidContract)?;
         let cpu = request
             .limits

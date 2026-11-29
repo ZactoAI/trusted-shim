@@ -29,6 +29,8 @@ pub struct OpenShellConfig {
     /// helper. Omit to retain provisioning-only operation and its config digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandates: Option<crate::openshell::mandates::Config>,
 }
 
 pub(crate) struct OpenShellRuntime {
@@ -37,6 +39,8 @@ pub(crate) struct OpenShellRuntime {
     endpoint: Endpoint,
     pub supervisor_image: Option<String>,
     pub attachments: bool,
+    pub mandate_config: Option<crate::openshell::mandates::Config>,
+    pub mandate_server: Option<crate::openshell::mandates::Server>,
 }
 
 impl OpenShellRuntime {
@@ -93,6 +97,8 @@ impl OpenShellRuntime {
             configuration_sha256,
             supervisor_image: config.supervisor_image,
             attachments,
+            mandate_config: config.mandates,
+            mandate_server: None,
         })
     }
 
@@ -101,6 +107,11 @@ impl OpenShellRuntime {
         payload: ProvisionRequest,
         attestation: Option<&crate::tee::AttestationGate>,
     ) -> Result<ProvisioningStatus> {
+        if payload.request.mandates.is_some()
+            && !self.mandate_server.as_ref().is_some_and(|s| s.ready())
+        {
+            return Err(Error::Unsupported);
+        }
         if !payload.request.services.is_empty() && self.supervisor_image.is_none() {
             return Err(Error::Unsupported);
         }

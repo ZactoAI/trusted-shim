@@ -80,6 +80,7 @@ fn fixture() -> (PolicyBundle, EvaluationRequest) {
         .unwrap()
         .as_secs();
     let r = EvaluationRequest {
+        state: None,
         execution: ExecutionIdentity {
             namespace: "tenant".into(),
             workload: "agent".into(),

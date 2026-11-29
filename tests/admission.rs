@@ -20,6 +20,7 @@ fn fixture() -> (PolicyBundle, EvaluationRequest, ProgramRef) {
     };
     policy.policy.sha256 = policy_digest(&policy).unwrap();
     let request = EvaluationRequest {
+        state: None,
         execution: ExecutionIdentity {
             namespace: "tenant".into(),
             workload: "app".into(),

@@ -789,6 +789,7 @@ fn authorization(
         .unwrap()
         .as_secs();
     let request = trusted_rail::EvaluationRequest {
+        state: None,
         execution: request.execution.clone(),
         principal: "fleet-gateway".into(),
         action_id: id.into(),
@@ -1211,6 +1212,7 @@ async fn native_dispatch_at_remote(via_daemon: bool) {
                 let config = DaemonConfig {
                     machine: Default::default(),
                     openshell: Some(OpenShellConfig {
+                        mandates: None,
                         socket: h._dir.path().join("driver.sock"),
                         admission_policy: "approved".into(),
                         ledger_endpoint: address.clone(),
