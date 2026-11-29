@@ -140,13 +140,13 @@ OpenShell gateway binary (`OPENSHELL_GATEWAY_BINARY`).
 ## Authority execution middleware
 
 Mandate enforcement is opt-in per workload: only a launch with an explicit
-`mandates` binding requires it. Unbound workloads, including ethproof, GOAT and
+`extensions["mandate-v2"]` binding requires it. Unbound workloads, including ethproof, GOAT and
 film, need no Mandate credentials, service availability or network calls. Their
 existing runtime access, attestation and proof requirements still apply. A native
 policy must not attach `attestx/authority-v2` to an unbound workload; this mismatch
 is rejected before launch. Workload names do not enable or bypass enforcement.
 
-`openshell.mandates` makes `attestx/authority-v2` available on a node; it does not
+`openshell.extensions["mandate-v2"]` makes `attestx/authority-v2` available on a node; it does not
 register workloads or change their policies. Omitting it leaves the Mandate
 client and server uninitialized. It requires an operator
 configured Authority URL and private token file, a pinned Authority public key,
@@ -157,7 +157,16 @@ mode 0600, and cannot be symlinks. Register the service under its exact name at
 the OpenShell gateway with HTTP hooks support, a 256 KiB payload bound and a
 sufficient request timeout (up to 30 seconds).
 
-Mandate launches carry `{issuer,owner,agent,names,protocol:2,
+Fleet carries a generic `extensions` object: up to eight versioned keys, object
+payloads, and 64 KiB in total. Every key is required: unknown adapters fail closed
+and extensions require native provisioning. Fleet compares the admitted object
+with the launch object unchanged; it does not interpret adapter payloads. Empty
+extensions are omitted to preserve unbound launch and node configuration hashes.
+Legacy top-level `mandates` launch/config fields are rejected; migrate them to
+`extensions["mandate-v2"]` before launching again. Existing allocation journals
+retain their private binding and remain available for inspection and cleanup.
+
+Mandate extension payloads carry `{issuer,owner,agent,names,protocol:2,
 required_capabilities:["http-mandates-v2"]}` outside the sandbox. The node resolves
 the authenticated supervisor's immutable sandbox ID through its private allocation
 journal; labels, request headers and display names cannot select the binding.
@@ -166,7 +175,7 @@ without exclusions. Every allowed outbound endpoint must inspect HTTP in enforce
 mode. Raw protocols, TLS passthrough, WebSocket upgrades and unsupported streams
 are refused. The normal Docker driver cannot run a mandate-bound launch.
 
-`runtime-mandates-v2` is advertised only while the middleware server is running.
+`runtime-extension:mandate-v2` is advertised only while the middleware server is running.
 If the optional middleware fails to initialize, the daemon continues without
 that capability so unrelated workloads and lifecycle operations remain available.
 Mandate-bound launches are refused until the middleware is available; an Authority

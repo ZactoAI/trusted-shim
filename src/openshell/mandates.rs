@@ -38,6 +38,23 @@ use tonic::{Request as Rpc, Response, Status};
 use trusted_rail_enforce::{type_request, Adapters, Observed, Typed};
 use trusted_rail_execution::{Begin, Client, HttpAuthority, Receipt};
 
+pub const EXTENSION: &str = "mandate-v2";
+pub const CAPABILITY: &str = "runtime-extension:mandate-v2";
+
+/// Decode only inside the adapter; Fleet carries these bytes without interpreting them.
+pub fn binding(request: &LaunchRequest) -> Result<Option<trusted_rail_execution::LaunchBinding>> {
+    request
+        .extensions
+        .get(EXTENSION)
+        .map(|value| {
+            let binding: trusted_rail_execution::LaunchBinding =
+                serde_json::from_value(value.clone()).map_err(|_| Error::InvalidContract)?;
+            binding.validate().map_err(|_| Error::InvalidContract)?;
+            Ok(binding)
+        })
+        .transpose()
+}
+
 pub const NAME: &str = "attestx/authority-v2";
 const MAX_BODY: u64 = 256 * 1024;
 
@@ -49,7 +66,7 @@ pub fn validate_policy(request: &LaunchRequest, policy: &sandbox::v1::SandboxPol
         .values()
         .filter(|m| m.middleware == NAME)
         .collect();
-    let Some(binding) = &request.mandates else {
+    let Some(binding) = binding(request)? else {
         // Installing the extension on a node does not opt all its workloads
         // into Mandate. Reject an accidental policy attachment before launch,
         // rather than contacting the middleware for an unregistered workload.
@@ -738,7 +755,7 @@ mod tests {
             "driver":"docker","image":"agent","command":["agent"],"environment":{},"limits":{},
             "policy":{"issuer":"fleet","policy_id":"p","version":1,"sha256":"aa".repeat(32)},
             "trust":{"attestation":{"mode":"skip_non_tee"},"policy_proof":"not_required","attestation_proof":"not_required"},
-            "services":[],"mandates":{"issuer":"clawup","owner":"owner","agent":"agent","names":["budget"]}
+            "services":[],"extensions":{"mandate-v2":{"issuer":"clawup","owner":"owner","agent":"agent","names":["budget"]}}
         })).unwrap();
         let mut policy = SandboxPolicy::default();
         assert!(validate_policy(&launch, &policy).is_err());
