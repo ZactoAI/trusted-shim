@@ -34,9 +34,9 @@ tonic-prost = "0.14"
 zkm-verifier = { git = "https://github.com/ProjectZKM/Ziren", rev = "c9988a098d92bc55a85ca9307c470d1f97be3337", optional = true }
 trusted-contracts = { git = "https://github.com/attestx/trusted-data-router", rev = "5aa93d4be778cf84714954c6d9f28631524610f7" }
 trusted-data-router = { git = "https://github.com/attestx/trusted-data-router", rev = "5aa93d4be778cf84714954c6d9f28631524610f7" }
-trusted-rail = { git = "https://github.com/attestx/trusted-rail", rev = "aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444" }
-trusted-rail-execution = { git = "https://github.com/attestx/trusted-rail", rev = "aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444" }
-trusted-rail-enforce = { git = "https://github.com/attestx/trusted-rail", rev = "aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444" }
+trusted-rail = { git = "https://github.com/attestx/trusted-rail", rev = "dcb9b26b2f188e75a9063264cc92dfa48e7274b8" }
+trusted-rail-execution = { git = "https://github.com/attestx/trusted-rail", rev = "dcb9b26b2f188e75a9063264cc92dfa48e7274b8" }
+trusted-rail-enforce = { git = "https://github.com/attestx/trusted-rail", rev = "dcb9b26b2f188e75a9063264cc92dfa48e7274b8" }
 ed25519-dalek = "2"
 tokio-stream = { version = "0.1", features = ["net"] }
 

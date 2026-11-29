@@ -140,7 +140,7 @@ OpenShell gateway binary (`OPENSHELL_GATEWAY_BINARY`).
 ## Authority execution middleware
 
 `openshell.mandates` enables `attestx/authority-v2`. It requires an operator
-configured Authority URL and private `authority_identity_file`, a pinned Authority public key,
+configured Authority URL and private token file, a pinned Authority public key,
 and the OpenShell extension JWT issuer, audience and pinned gateway key. Use
 `listen` with an IP/port; `tls_cert_file` and `tls_key_file` are required unless
 listening on loopback. Credentials are regular root/current-user owned files,
@@ -162,11 +162,5 @@ It uses `trusted-rail-execution` for atomic multi-mandate authorization, exclusi
 claims, durable receipts and observed response reporting. If dispatch or outcome
 is ambiguous, budget remains consumed and the request is not resent. An HTTP
 response is an observed result, not proof of settlement. This adds no TEE claim.
-The SDK reloads the private JSON array of Identity objects on every request and
-selects only a Mandate-issued Executor certificate for the exact full binding.
-An Owner certificate cannot be used as fallback. An empty store fails closed for
-all requests until credentials are provisioned. Authority verifies the holder's
-request signature, scope, expiry and revocation itself. Point directly to the
-independent Authority over HTTPS (HTTP only on loopback); there is no ClawUp
-node-token proxy. Provision/revoke certificates with allocation lifecycle, and
-never give the private file to the sandbox.
+The Authority backend must separately authorize the exact allocation/lease/node
+binding for the supplied credential; never give this token to the sandbox.

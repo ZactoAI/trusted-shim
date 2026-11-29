@@ -87,7 +87,7 @@ pub fn validate_policy(request: &LaunchRequest, policy: &sandbox::v1::SandboxPol
 pub struct Config {
     pub listen: SocketAddr,
     pub authority_url: String,
-    pub authority_identity_file: PathBuf,
+    pub authority_token_file: PathBuf,
     pub authority_public_key: String,
     pub gateway_issuer: String,
     pub gateway_audience: String,
@@ -226,10 +226,7 @@ impl Server {
         driver: ManagedNativeDriver,
         stop: CancellationToken,
     ) -> Result<Self> {
-        if config.gateway_issuer.is_empty()
-            || config.gateway_audience.is_empty()
-            || !config.authority_identity_file.is_absolute()
-        {
+        if config.gateway_issuer.is_empty() || config.gateway_audience.is_empty() {
             return Err(Error::InvalidContract);
         }
         let url = reqwest::Url::parse(&config.authority_url).map_err(|_| Error::InvalidContract)?;
@@ -239,13 +236,11 @@ impl Server {
         {
             return Err(Error::InvalidContract);
         }
+        let token = String::from_utf8(private_file(&config.authority_token_file)?)
+            .map_err(|_| Error::InvalidContract)?;
         let client = Client::new(
-            HttpAuthority::from_identity_file(
-                config.authority_url,
-                config.authority_identity_file,
-                config.authority_public_key.clone(),
-            )
-            .map_err(|_| Error::InvalidContract)?,
+            HttpAuthority::new(config.authority_url, token.trim().into())
+                .map_err(|_| Error::InvalidContract)?,
             &config.authority_public_key,
         )
         .map_err(|_| Error::InvalidContract)?;
