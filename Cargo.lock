@@ -7683,7 +7683,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=e6403e523da293ae8ee349c7d44082ddcbf11586#e6403e523da293ae8ee349c7d44082ddcbf11586"
+source = "git+https://github.com/attestx/trusted-rail?rev=aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444#aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444"
 dependencies = [
  "async-trait",
  "hex",
@@ -7698,7 +7698,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=e6403e523da293ae8ee349c7d44082ddcbf11586#e6403e523da293ae8ee349c7d44082ddcbf11586"
+source = "git+https://github.com/attestx/trusted-rail?rev=aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444#aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -7717,7 +7717,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=e6403e523da293ae8ee349c7d44082ddcbf11586#e6403e523da293ae8ee349c7d44082ddcbf11586"
+source = "git+https://github.com/attestx/trusted-rail?rev=aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444#aa6b1e615b8cbe7ee4ba13ea7de41f9df559a444"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
