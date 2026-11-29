@@ -347,7 +347,7 @@ impl Daemon {
                         value["features"]
                             .as_array_mut()
                             .unwrap()
-                            .push(json!("runtime-mandates-v2"));
+                            .push(json!(crate::openshell::mandates::CAPABILITY));
                     }
                     value["openshell_config_sha256"] = json!(native.configuration_sha256);
                     value["features"]
@@ -687,23 +687,31 @@ pub async fn serve_configured(
         .map(|c| crate::openshell_daemon::OpenShellRuntime::open(state, node_id.clone(), c))
         .transpose()?;
     if let Some(native) = &mut openshell {
-        if let Some(config) = native.mandate_config.take() {
-            match crate::openshell::mandates::Server::bind(
-                config,
-                native.driver.clone(),
-                stop.clone(),
-            )
-            .await
-            {
+        for (name, value) in std::mem::take(&mut native.extension_configs) {
+            let result = if name == crate::openshell::mandates::EXTENSION {
+                match serde_json::from_value(value) {
+                    Ok(config) => {
+                        crate::openshell::mandates::Server::bind(
+                            config,
+                            native.driver.clone(),
+                            stop.clone(),
+                        )
+                        .await
+                    }
+                    Err(_) => Err(Error::InvalidContract),
+                }
+            } else {
+                Err(Error::Unsupported)
+            };
+            match result {
                 Ok(server) => native.mandate_server = Some(server),
-                // Mandate enforcement is an optional workload capability. A
-                // broken extension must not take unrelated workloads or their
-                // cleanup offline. Bound launches still require a ready server
-                // in OpenShellRuntime::provision and cannot fall back to Docker.
-                Err(error) => eprintln!("shim mandate middleware unavailable: {error}"),
+                // Optional node capability failure must not take unrelated
+                // workloads offline. Bound launches still fail closed.
+                Err(error) => eprintln!("shim runtime extension unavailable: {error}"),
             }
         }
     }
+
     let socket_path = state.join("control.sock");
     match std::fs::remove_file(&socket_path) {
         Ok(()) => {}

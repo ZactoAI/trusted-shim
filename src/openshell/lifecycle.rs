@@ -394,7 +394,7 @@ impl ManagedNativeDriver {
             phase: ProvisioningPhase::Authorizing,
             instance_id: None,
             services,
-            mandates: request.mandates.clone(),
+            mandates: super::mandates::binding(request)?,
         };
         // Idempotent and never consumes authority; upstream admission inspects
         // these volumes, so they must exist before native validation.

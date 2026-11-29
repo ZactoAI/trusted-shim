@@ -36,8 +36,10 @@ pub struct TrustRequirements {
 #[serde(deny_unknown_fields)]
 pub struct LaunchRequest {
     pub execution: ExecutionIdentity,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mandates: Option<trusted_rail_execution::LaunchBinding>,
+    /// Required native middleware extensions. Keys identify versioned adapters;
+    /// payloads are opaque to the scheduler and never enter the sandbox.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extensions: BTreeMap<String, serde_json::Value>,
     pub driver: String,
     pub image: String,
     pub command: Vec<String>,

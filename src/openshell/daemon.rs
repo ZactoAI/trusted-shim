@@ -29,8 +29,8 @@ pub struct OpenShellConfig {
     /// helper. Omit to retain provisioning-only operation and its config digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor_image: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mandates: Option<crate::openshell::mandates::Config>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extensions: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 pub(crate) struct OpenShellRuntime {
@@ -39,7 +39,7 @@ pub(crate) struct OpenShellRuntime {
     endpoint: Endpoint,
     pub supervisor_image: Option<String>,
     pub attachments: bool,
-    pub mandate_config: Option<crate::openshell::mandates::Config>,
+    pub extension_configs: std::collections::BTreeMap<String, serde_json::Value>,
     pub mandate_server: Option<crate::openshell::mandates::Server>,
 }
 
@@ -97,7 +97,7 @@ impl OpenShellRuntime {
             configuration_sha256,
             supervisor_image: config.supervisor_image,
             attachments,
-            mandate_config: config.mandates,
+            extension_configs: config.extensions,
             mandate_server: None,
         })
     }
@@ -107,7 +107,10 @@ impl OpenShellRuntime {
         payload: ProvisionRequest,
         attestation: Option<&crate::tee::AttestationGate>,
     ) -> Result<ProvisioningStatus> {
-        if payload.request.mandates.is_some()
+        if payload
+            .request
+            .extensions
+            .contains_key(crate::openshell::mandates::EXTENSION)
             && !self.mandate_server.as_ref().is_some_and(|s| s.ready())
         {
             return Err(Error::Unsupported);

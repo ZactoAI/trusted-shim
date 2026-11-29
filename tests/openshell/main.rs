@@ -124,11 +124,11 @@ fn unbound_workloads_never_attach_the_authority_middleware() {
 
         // The same workload name must enforce when explicitly registered.
         let mut registered = launch.clone();
-        registered.mandates = Some(
-            serde_json::from_value(serde_json::json!({
+        registered.extensions.insert(
+            "mandate-v2".into(),
+            serde_json::json!({
                 "issuer":"clawup", "owner":"owner", "agent":"agent", "names":["budget"]
-            }))
-            .unwrap(),
+            }),
         );
         assert!(trusted_shim::access::driver_bounds(&registered).is_err());
         assert!(GatewayLaunch::new(registered, policy.clone()).is_err());
@@ -146,6 +146,49 @@ fn unbound_workloads_never_attach_the_authority_middleware() {
             GatewayLaunch::new(launch, policy),
             Err(trusted_shim::Error::InvalidContract)
         ));
+    }
+}
+
+#[test]
+fn required_extensions_cannot_be_dropped_or_downgraded() {
+    let (mut launch, _, _) = fixture();
+    launch.access_policy_sha256 = None;
+    let original = serde_json::to_value(&launch).unwrap();
+    assert!(original.get("extensions").is_none());
+    let mut legacy = original.clone();
+    legacy["mandates"] = serde_json::json!({"names":["budget"]});
+    assert!(serde_json::from_value::<trusted_shim::runtime::LaunchRequest>(legacy).is_err());
+
+    launch
+        .extensions
+        .insert("unknown-v2".into(), serde_json::json!({}));
+    assert!(trusted_shim::access::requires_native(&launch));
+    assert!(trusted_shim::access::driver_bounds(&launch).is_err());
+    assert!(GatewayLaunch::new(launch.clone(), SandboxPolicy::default()).is_err());
+    launch.extensions.clear();
+    for change in [
+        serde_json::json!({"protocol":1}),
+        serde_json::json!({"protocol":true}),
+        serde_json::json!({"required_capabilities":["wallet-sign-v2"]}),
+        serde_json::json!({"names":["budget","budget"]}),
+        serde_json::json!({"owner":"other/user"}),
+        serde_json::json!({"extra":"unrecognized"}),
+    ] {
+        let mut binding = serde_json::json!({"issuer":"clawup","owner":"owner","agent":"agent","names":["budget"]});
+        binding
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        launch.extensions.insert("mandate-v2".into(), binding);
+        assert!(trusted_shim::access::validate(&launch).is_err());
+    }
+    for invalid in [
+        serde_json::json!(null),
+        serde_json::json!([]),
+        serde_json::json!({"big":"x".repeat(65536)}),
+    ] {
+        launch.extensions.insert("mandate-v2".into(), invalid);
+        assert!(trusted_shim::access::validate(&launch).is_err());
     }
 }
 
@@ -1261,19 +1304,21 @@ async fn native_dispatch_at_remote(via_daemon: bool, broken_mandates: bool) {
                     openshell: Some(OpenShellConfig {
                         // Missing extension credentials must not prevent an
                         // unrelated workload from launching or being recovered.
-                        mandates: broken_mandates.then(|| {
-                            trusted_shim::openshell::mandates::Config {
-                                listen: "127.0.0.1:0".parse().unwrap(),
-                                authority_url: "http://127.0.0.1:1".into(),
-                                authority_token_file: h._dir.path().join("missing-mandate-token"),
-                                authority_public_key: "11".repeat(32),
-                                gateway_issuer: "gateway".into(),
-                                gateway_audience: "authority".into(),
-                                gateway_public_key: "22".repeat(32),
-                                tls_cert_file: None,
-                                tls_key_file: None,
-                            }
-                        }),
+                        extensions: if broken_mandates {
+                            std::collections::BTreeMap::from([(
+                                "mandate-v2".into(),
+                                json!({
+                                    "listen":"127.0.0.1:0",
+                                    "authority_url":"http://127.0.0.1:1",
+                                    "authority_token_file":h._dir.path().join("missing-mandate-token"),
+                                    "authority_public_key":"11".repeat(32),
+                                    "gateway_issuer":"gateway", "gateway_audience":"authority",
+                                    "gateway_public_key":"22".repeat(32)
+                                }),
+                            )])
+                        } else {
+                            Default::default()
+                        },
                         socket: h._dir.path().join("driver.sock"),
                         admission_policy: "approved".into(),
                         ledger_endpoint: address.clone(),
@@ -1329,9 +1374,9 @@ async fn native_dispatch_at_remote(via_daemon: bool, broken_mandates: bool) {
             assert!(!caps["result"]["features"]
                 .as_array()
                 .unwrap()
-                .contains(&json!("runtime-mandates-v2")));
+                .contains(&json!("runtime-extension:mandate-v2")));
             let mut bound = command.clone();
-            bound["payload"]["request"]["mandates"] = json!({
+            bound["payload"]["request"]["extensions"]["mandate-v2"] = json!({
                 "issuer":"clawup", "owner":"owner", "agent":"agent", "names":["budget"]
             });
             assert_eq!(
