@@ -108,6 +108,48 @@ fn fixture() -> (LaunchRequest, DriverSandbox, String) {
 }
 
 #[test]
+fn unbound_workloads_never_attach_the_authority_middleware() {
+    use openshell_core::proto::sandbox::v1::NetworkMiddlewareConfig;
+
+    for workload in ["ethproof", "goat", "film"] {
+        let (mut launch, _, _) = fixture();
+        launch.execution.workload = workload.into();
+        launch.access_policy_sha256 = None;
+        assert!(trusted_shim::access::driver_bounds(&launch).is_ok());
+
+        // Native isolation is also independent of Mandate registration.
+        let mut policy = SandboxPolicy::default();
+        launch.access_policy_sha256 = Some(deterministic_policy_hash(&policy));
+        assert!(GatewayLaunch::new(launch.clone(), policy.clone()).is_ok());
+
+        // The same workload name must enforce when explicitly registered.
+        let mut registered = launch.clone();
+        registered.mandates = Some(
+            serde_json::from_value(serde_json::json!({
+                "issuer":"clawup", "owner":"owner", "agent":"agent", "names":["budget"]
+            }))
+            .unwrap(),
+        );
+        assert!(trusted_shim::access::driver_bounds(&registered).is_err());
+        assert!(GatewayLaunch::new(registered, policy.clone()).is_err());
+
+        // A node-wide extension registration cannot silently opt this app in.
+        policy.network_middlewares.insert(
+            "authority".into(),
+            NetworkMiddlewareConfig {
+                middleware: trusted_shim::openshell::mandates::NAME.into(),
+                ..Default::default()
+            },
+        );
+        launch.access_policy_sha256 = Some(deterministic_policy_hash(&policy));
+        assert!(matches!(
+            GatewayLaunch::new(launch, policy),
+            Err(trusted_shim::Error::InvalidContract)
+        ));
+    }
+}
+
+#[test]
 fn native_service_targets_are_admitted_and_bound_to_the_create_proof() {
     let (mut launch, sandbox, policy_hash) = fixture();
     launch.services = serde_json::from_value(serde_json::json!([{
@@ -789,6 +831,7 @@ fn authorization(
         .unwrap()
         .as_secs();
     let request = trusted_rail::EvaluationRequest {
+        state: None,
         execution: request.execution.clone(),
         principal: "fleet-gateway".into(),
         action_id: id.into(),
@@ -1118,15 +1161,20 @@ impl trusted_shim::ledger_transport::wire::authorization_ledger_server::Authoriz
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_dispatch_requires_unambiguous_consumption_at_remote_central_ledger() {
-    native_dispatch_at_remote(false).await;
+    native_dispatch_at_remote(false, false).await;
 }
 
 #[tokio::test]
 async fn daemon_provisioning_survives_restarts_and_gateway_outages_without_storing_credentials() {
-    native_dispatch_at_remote(true).await;
+    native_dispatch_at_remote(true, false).await;
 }
 
-async fn native_dispatch_at_remote(via_daemon: bool) {
+#[tokio::test]
+async fn optional_mandate_failure_does_not_block_unbound_provisioning_or_cleanup() {
+    native_dispatch_at_remote(true, true).await;
+}
+
+async fn native_dispatch_at_remote(via_daemon: bool, broken_mandates: bool) {
     use trusted_rail::{rego::*, *};
     use trusted_shim::{
         contracts::ProofKind,
@@ -1211,6 +1259,21 @@ async fn native_dispatch_at_remote(via_daemon: bool) {
                 let config = DaemonConfig {
                     machine: Default::default(),
                     openshell: Some(OpenShellConfig {
+                        // Missing extension credentials must not prevent an
+                        // unrelated workload from launching or being recovered.
+                        mandates: broken_mandates.then(|| {
+                            trusted_shim::openshell::mandates::Config {
+                                listen: "127.0.0.1:0".parse().unwrap(),
+                                authority_url: "http://127.0.0.1:1".into(),
+                                authority_token_file: h._dir.path().join("missing-mandate-token"),
+                                authority_public_key: "11".repeat(32),
+                                gateway_issuer: "gateway".into(),
+                                gateway_audience: "authority".into(),
+                                gateway_public_key: "22".repeat(32),
+                                tls_cert_file: None,
+                                tls_key_file: None,
+                            }
+                        }),
                         socket: h._dir.path().join("driver.sock"),
                         admission_policy: "approved".into(),
                         ledger_endpoint: address.clone(),
@@ -1263,6 +1326,19 @@ async fn native_dispatch_at_remote(via_daemon: bool) {
             .unwrap();
             let command = json!({"operation":"provision","payload":payload});
             let caps = call(json!({"operation":"capabilities"})).await;
+            assert!(!caps["result"]["features"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("runtime-mandates-v2")));
+            let mut bound = command.clone();
+            bound["payload"]["request"]["mandates"] = json!({
+                "issuer":"clawup", "owner":"owner", "agent":"agent", "names":["budget"]
+            });
+            assert_eq!(
+                call(bound).await["error"],
+                "unsupported runtime or trust requirement"
+            );
+            assert_eq!(h.service.created.load(Ordering::SeqCst), 0);
             let allocated =
                 call(json!({"operation":"allocate","driver":"docker","execution":r.execution}))
                     .await;

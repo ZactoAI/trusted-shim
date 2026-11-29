@@ -36,6 +36,8 @@ pub struct TrustRequirements {
 #[serde(deny_unknown_fields)]
 pub struct LaunchRequest {
     pub execution: ExecutionIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandates: Option<trusted_rail_execution::LaunchBinding>,
     pub driver: String,
     pub image: String,
     pub command: Vec<String>,

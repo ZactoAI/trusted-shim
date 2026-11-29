@@ -37,6 +37,7 @@ fn fixture() -> (PolicyBundle, EvaluationRequest) {
         .unwrap()
         .as_secs();
     let request = EvaluationRequest {
+        state: None,
         execution: ExecutionIdentity {
             namespace: "n".into(),
             workload: "w".into(),

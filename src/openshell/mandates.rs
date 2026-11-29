@@ -1,0 +1,813 @@
+//! Observed HTTP execution through the same Authority SDK as wallet signing.
+//! The gateway authenticates the supervisor; the node resolves its immutable
+//! sandbox ID to a private Fleet binding. Workload headers never select it.
+use crate::{openshell_lifecycle::ManagedNativeDriver, runtime::LaunchRequest, Error, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use ed25519_dalek::{Signature, VerifyingKey};
+use openshell_core::{
+    extension_protocol::{
+        http_hooks_middleware_metadata, validate_gateway_metadata, ExtensionFamily,
+    },
+    middleware::{
+        HttpRequestHookResultStream, HttpResponseHookResultStream, WebSocketResponseStream,
+    },
+    proto::{
+        middleware::v1::{
+            http_hooks_server::{HttpHooks, HttpHooksServer},
+            supervisor_middleware_server::{SupervisorMiddleware, SupervisorMiddlewareServer},
+        },
+        *,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
+use tokio_util::sync::CancellationToken;
+use tonic::{Request as Rpc, Response, Status};
+use trusted_rail_enforce::{type_request, Adapters, Observed, Typed};
+use trusted_rail_execution::{Begin, Client, HttpAuthority, Receipt};
+
+pub const NAME: &str = "attestx/authority-v2";
+const MAX_BODY: u64 = 256 * 1024;
+
+/// No passthrough or audit-mode route may bypass the observed HTTP boundary.
+/// This stage must be last, so earlier middleware mutations are evaluated.
+pub fn validate_policy(request: &LaunchRequest, policy: &sandbox::v1::SandboxPolicy) -> Result<()> {
+    let guards: Vec<_> = policy
+        .network_middlewares
+        .values()
+        .filter(|m| m.middleware == NAME)
+        .collect();
+    let Some(binding) = &request.mandates else {
+        // Installing the extension on a node does not opt all its workloads
+        // into Mandate. Reject an accidental policy attachment before launch,
+        // rather than contacting the middleware for an unregistered workload.
+        return if guards.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::InvalidContract)
+        };
+    };
+    binding.validate().map_err(|_| Error::InvalidContract)?;
+    if guards.len() != 1 {
+        return Err(Error::Untrusted);
+    }
+    let guard = guards[0];
+    if !matches!(guard.on_error.as_str(), "" | "fail_closed")
+        || guard.config.as_ref().is_some_and(|c| !c.fields.is_empty())
+        || !guard
+            .endpoints
+            .as_ref()
+            .is_some_and(|e| e.include == ["**"] && e.exclude.is_empty())
+        || policy
+            .network_middlewares
+            .values()
+            .any(|m| m.middleware != NAME && m.order >= guard.order)
+        || policy
+            .network_policies
+            .values()
+            .flat_map(|p| &p.endpoints)
+            .any(|e| {
+                !matches!(e.protocol.as_str(), "rest" | "graphql" | "json-rpc" | "mcp")
+                    || e.tls != 0
+                    || e.enforcement != 1
+            })
+    {
+        return Err(Error::Untrusted);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub listen: SocketAddr,
+    pub authority_url: String,
+    pub authority_token_file: PathBuf,
+    pub authority_public_key: String,
+    pub gateway_issuer: String,
+    pub gateway_audience: String,
+    pub gateway_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_file: Option<PathBuf>,
+}
+
+fn private_file(path: &Path) -> Result<Vec<u8>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    if !path.is_absolute() {
+        return Err(Error::InvalidContract);
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|_| Error::Unavailable)?;
+    let meta = file.metadata().map_err(|_| Error::Unavailable)?;
+    if !meta.is_file()
+        || meta.permissions().mode() & 0o077 != 0
+        || ![0, unsafe { libc::geteuid() }].contains(&meta.uid())
+    {
+        return Err(Error::Untrusted);
+    }
+    let mut bytes = Vec::new();
+    file.take(65537)
+        .read_to_end(&mut bytes)
+        .map_err(|_| Error::Unavailable)?;
+    if bytes.is_empty() || bytes.len() > 65536 {
+        return Err(Error::InvalidContract);
+    }
+    Ok(bytes)
+}
+fn key(value: &str) -> Result<VerifyingKey> {
+    let bytes: [u8; 32] = hex::decode(value)
+        .map_err(|_| Error::InvalidContract)?
+        .try_into()
+        .map_err(|_| Error::InvalidContract)?;
+    VerifyingKey::from_bytes(&bytes).map_err(|_| Error::InvalidContract)
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Claims {
+    iss: String,
+    aud: String,
+    sub: String,
+    iat: i64,
+    exp: i64,
+    jti: String,
+    caller_kind: String,
+    sandbox_id: Option<String>,
+}
+struct Authentication {
+    issuer: String,
+    audience: String,
+    key: VerifyingKey,
+}
+impl Authentication {
+    fn verify<T>(&self, request: &Rpc<T>) -> std::result::Result<Claims, Status> {
+        let denied = || Status::unauthenticated("invalid OpenShell extension credential");
+        let token = request
+            .metadata()
+            .get("authorization")
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .ok_or_else(denied)?;
+        if token.len() > 16384 {
+            return Err(denied());
+        }
+        let parts: Vec<_> = token.split('.').collect();
+        if parts.len() != 3 {
+            return Err(denied());
+        }
+        let header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[0]).map_err(|_| denied())?)
+                .map_err(|_| denied())?;
+        if header["alg"] != "EdDSA"
+            || header["typ"] != "openshell-ext+jwt"
+            || header.get("crit").is_some()
+        {
+            return Err(denied());
+        }
+        let signature = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|_| denied())?;
+        self.key
+            .verify_strict(
+                format!("{}.{}", parts[0], parts[1]).as_bytes(),
+                &Signature::from_slice(&signature).map_err(|_| denied())?,
+            )
+            .map_err(|_| denied())?;
+        let claims: Claims =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).map_err(|_| denied())?)
+                .map_err(|_| denied())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| denied())?
+            .as_secs() as i64;
+        if claims.iss != self.issuer
+            || claims.aud != self.audience
+            || claims.iat < 0
+            || claims.iat > now
+            || claims.exp <= now
+            || claims
+                .exp
+                .checked_sub(claims.iat)
+                .is_none_or(|ttl| !(1..=3600).contains(&ttl))
+            || claims.jti.is_empty()
+            || claims.jti.len() > 256
+        {
+            return Err(denied());
+        }
+        match (claims.caller_kind.as_str(), claims.sandbox_id.as_deref()) {
+            ("gateway", None) if claims.sub == claims.iss => {}
+            ("supervisor", Some(id))
+                if !id.is_empty()
+                    && id.len() <= 256
+                    && claims.sub == format!("spiffe://openshell/sandbox/{id}") => {}
+            _ => return Err(denied()),
+        }
+        Ok(claims)
+    }
+}
+
+pub struct Server {
+    ready: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Server {
+    pub fn ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.task.is_finished()
+    }
+    pub async fn bind(
+        config: Config,
+        driver: ManagedNativeDriver,
+        stop: CancellationToken,
+    ) -> Result<Self> {
+        if config.gateway_issuer.is_empty() || config.gateway_audience.is_empty() {
+            return Err(Error::InvalidContract);
+        }
+        let url = reqwest::Url::parse(&config.authority_url).map_err(|_| Error::InvalidContract)?;
+        if url.scheme() != "https"
+            && !(url.scheme() == "http"
+                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]" | "::1")))
+        {
+            return Err(Error::InvalidContract);
+        }
+        let token = String::from_utf8(private_file(&config.authority_token_file)?)
+            .map_err(|_| Error::InvalidContract)?;
+        let client = Client::new(
+            HttpAuthority::new(config.authority_url, token.trim().into())
+                .map_err(|_| Error::InvalidContract)?,
+            &config.authority_public_key,
+        )
+        .map_err(|_| Error::InvalidContract)?;
+        let service = Middleware {
+            driver,
+            client: Arc::new(client),
+            adapters: Arc::new(Adapters::builtin()),
+            authentication: Arc::new(Authentication {
+                issuer: config.gateway_issuer,
+                audience: config.gateway_audience,
+                key: key(&config.gateway_public_key)?,
+            }),
+        };
+        let mut server = tonic::transport::Server::builder().concurrency_limit_per_connection(32);
+        match (config.tls_cert_file, config.tls_key_file) {
+            (Some(cert), Some(secret)) => {
+                let identity = tonic::transport::Identity::from_pem(
+                    private_file(&cert)?,
+                    private_file(&secret)?,
+                );
+                server = server
+                    .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+                    .map_err(|_| Error::InvalidContract)?;
+            }
+            (None, None) if config.listen.ip().is_loopback() => {}
+            _ => return Err(Error::InvalidContract),
+        }
+        let listener = tokio::net::TcpListener::bind(config.listen)
+            .await
+            .map_err(|_| Error::Unavailable)?;
+        let ready = Arc::new(AtomicBool::new(true));
+        let active = ready.clone();
+        let task = tokio::spawn(async move {
+            let _ = server
+                .add_service(
+                    SupervisorMiddlewareServer::new(service.clone())
+                        .max_decoding_message_size(1024 * 1024),
+                )
+                .add_service(HttpHooksServer::new(service).max_decoding_message_size(1024 * 1024))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), stop.cancelled())
+                .await;
+            active.store(false, Ordering::Release);
+        });
+        Ok(Self { ready, task })
+    }
+}
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+#[derive(Clone)]
+struct Middleware {
+    driver: ManagedNativeDriver,
+    client: Arc<Client<HttpAuthority>>,
+    adapters: Arc<Adapters>,
+    authentication: Arc<Authentication>,
+}
+fn denied(code: &str) -> HttpDenial {
+    HttpDenial {
+        diagnostics: Some(MiddlewareDiagnostics {
+            reason: "The Authority could not authorize or record this request".into(),
+            reason_code: code.into(),
+            ..Default::default()
+        }),
+    }
+}
+fn continued() -> HttpPreflightResult {
+    HttpPreflightResult {
+        decision: Some(http_preflight_result::Decision::ContinueWithoutBody(
+            HttpContinue {},
+        )),
+        ..Default::default()
+    }
+}
+
+impl Middleware {
+    async fn authorize(
+        &self,
+        sandbox: &str,
+        head: &HttpRequestHookPreflight,
+        body: &[u8],
+    ) -> std::result::Result<Receipt, Status> {
+        let fail = || Status::permission_denied("mandate execution refused");
+        let context = head.context.as_ref().ok_or_else(fail)?;
+        if context.sandbox_id != sandbox
+            || context.request_id.is_empty()
+            || head.phase != SupervisorMiddlewarePhase::PreCredentials as i32
+            || head.middleware_name != NAME
+            || head.config.as_ref().is_some_and(|c| !c.fields.is_empty())
+            || body.len() > MAX_BODY as usize
+        {
+            return Err(fail());
+        }
+        let binding = self.driver.mandate_binding(sandbox).map_err(|_| fail())?;
+        let request = head.request.as_ref().ok_or_else(fail)?;
+        let target = request.target.as_ref().ok_or_else(fail)?;
+        let binary = context
+            .originating_process
+            .as_ref()
+            .map_or("unknown", |p| p.binary.as_str());
+        let headers: Vec<_> = request
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        let action = match type_request(
+            &Observed {
+                method: &target.method,
+                scheme: &target.scheme,
+                host: &target.host,
+                port: u16::try_from(target.port).map_err(|_| fail())?,
+                path: &target.path,
+                query: &target.query,
+                binary,
+                headers: &headers,
+                body,
+            },
+            &self.adapters,
+        ) {
+            Typed::Money(action) | Typed::Http(action) => action,
+            Typed::Refused(_) => return Err(fail()),
+        };
+        let payload=trusted_rail::rego::commitment("trusted-shim.observed-http.v2",&json!({
+            "method":target.method,"scheme":target.scheme,"host":target.host,"port":target.port,
+            "path":target.path,"query":target.query,"headers":headers,"body_sha256":hex::encode(Sha256::digest(body))
+        })).map_err(|_|fail())?;
+        let ask = trusted_rail_execution::Request {
+            binding,
+            action_id: context.request_id.clone(),
+            kind: trusted_rail_execution::Kind::HttpRequest,
+            action: trusted_rail_execution::Action {
+                operation: action.operation,
+                resource: action.resource,
+                parameters: action.parameters,
+            },
+            payload_sha256: payload,
+        };
+        let Begin::Dispatch(permit) = self.client.begin(ask).await.map_err(|_| fail())? else {
+            return Err(fail());
+        };
+        let receipt = permit.receipt();
+        self.driver
+            .remember_mandate(sandbox, &context.request_id, &receipt)
+            .map_err(|_| fail())?;
+        Ok(receipt)
+    }
+}
+
+#[tonic::async_trait]
+impl SupervisorMiddleware for Middleware {
+    type EvaluateWebSocketSessionStream = WebSocketResponseStream;
+    async fn describe(
+        &self,
+        request: Rpc<MiddlewareDescribeRequest>,
+    ) -> std::result::Result<Response<MiddlewareManifest>, Status> {
+        self.authentication.verify(&request)?;
+        let manifest = MiddlewareManifest {
+            name: NAME.into(),
+            service_version: env!("CARGO_PKG_VERSION").into(),
+            expected_audience: self.authentication.audience.clone(),
+            extension: Some(http_hooks_middleware_metadata(
+                NAME,
+                openshell_core::VERSION,
+            )),
+            bindings: vec![
+                // Select upgrades too, so fail-closed denial happens before the
+                // upstream handshake rather than leaving a WebSocket bypass.
+                MiddlewareBinding {
+                    operation: SupervisorMiddlewareOperation::WebsocketMessage as i32,
+                    phase: SupervisorMiddlewarePhase::PreCredentials as i32,
+                    max_payload_bytes: MAX_BODY,
+                    ..Default::default()
+                },
+                MiddlewareBinding {
+                    operation: SupervisorMiddlewareOperation::HttpRequest as i32,
+                    phase: SupervisorMiddlewarePhase::PreCredentials as i32,
+                    max_payload_bytes: MAX_BODY,
+                    ..Default::default()
+                },
+                MiddlewareBinding {
+                    operation: SupervisorMiddlewareOperation::HttpResponse as i32,
+                    phase: SupervisorMiddlewarePhase::PreReturn as i32,
+                    ..Default::default()
+                },
+            ],
+        };
+        validate_gateway_metadata(
+            ExtensionFamily::SupervisorMiddleware,
+            NAME,
+            manifest.extension.as_ref(),
+            request.into_inner().gateway,
+        )
+        .map_err(|_| Status::failed_precondition("HTTP hooks v2 required"))?;
+        Ok(Response::new(manifest))
+    }
+    async fn validate_config(
+        &self,
+        request: Rpc<ValidateConfigRequest>,
+    ) -> std::result::Result<Response<ValidateConfigResponse>, Status> {
+        self.authentication.verify(&request)?;
+        let request = request.into_inner();
+        let valid =
+            request.middleware_name == NAME && request.config.is_none_or(|c| c.fields.is_empty());
+        Ok(Response::new(ValidateConfigResponse {
+            valid,
+            reason: if valid {
+                String::new()
+            } else {
+                "bindings come from the node's private allocation journal".into()
+            },
+        }))
+    }
+    async fn evaluate_http_request(
+        &self,
+        _: Rpc<HttpRequestEvaluation>,
+    ) -> std::result::Result<Response<HttpRequestResult>, Status> {
+        Err(Status::unimplemented("authenticated HTTP hooks required"))
+    }
+    async fn evaluate_web_socket_session(
+        &self,
+        _: Rpc<tonic::Streaming<WebSocketSessionEvent>>,
+    ) -> std::result::Result<Response<Self::EvaluateWebSocketSessionStream>, Status> {
+        Err(Status::permission_denied(
+            "WebSocket mandate enforcement is not supported",
+        ))
+    }
+}
+
+#[tonic::async_trait]
+impl HttpHooks for Middleware {
+    type EvaluateHttpRequestHookStream = HttpRequestHookResultStream;
+    type EvaluateHttpResponseHookStream = HttpResponseHookResultStream;
+    async fn evaluate_http_request_hook(
+        &self,
+        request: Rpc<tonic::Streaming<HttpRequestHookEvent>>,
+    ) -> std::result::Result<Response<Self::EvaluateHttpRequestHookStream>, Status> {
+        let sandbox = self
+            .authentication
+            .verify(&request)?
+            .sandbox_id
+            .ok_or_else(|| Status::permission_denied("supervisor credential required"))?;
+        let mut events = request.into_inner();
+        let service = self.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel(2);
+        tokio::spawn(async move {
+            use http_request_hook_event::Event;
+            use http_request_hook_result::Result as Wire;
+            let mut forwarded = false;
+            let run = async {
+                let Some(HttpRequestHookEvent {
+                    event: Some(Event::Preflight(head)),
+                }) = events.message().await?
+                else {
+                    return Err(Status::invalid_argument("preflight required"));
+                };
+                let bodyless = head.declared_body_bytes == Some(0)
+                    || head
+                        .unavailable_body_modes
+                        .iter()
+                        .any(|m| m.reason == HttpBodyUnavailableReason::Bodyless as i32);
+                let receipt;
+                if bodyless {
+                    receipt = service.authorize(&sandbox, &head, &[]).await?;
+                    sender
+                        .send(Ok(HttpRequestHookResult {
+                            result: Some(Wire::PreflightResult(continued())),
+                        }))
+                        .await
+                        .map_err(|_| Status::cancelled("closed"))?;
+                } else {
+                    let limit = head
+                        .limits
+                        .as_ref()
+                        .map_or(0, |l| l.max_whole_body_bytes)
+                        .min(MAX_BODY);
+                    if !head
+                        .permitted_body_modes
+                        .contains(&(HttpBodyMode::WholeBody as i32))
+                        || limit == 0
+                        || head.declared_body_bytes.is_some_and(|n| n > limit)
+                    {
+                        return Err(Status::permission_denied("body cannot be inspected"));
+                    }
+                    let inspect = HttpPreflightResult {
+                        decision: Some(http_preflight_result::Decision::Inspect(HttpInspect {
+                            mode: Some(http_inspect::Mode::WholeBody(HttpWholeBodyMode {
+                                max_body_bytes: limit,
+                            })),
+                        })),
+                        ..Default::default()
+                    };
+                    sender
+                        .send(Ok(HttpRequestHookResult {
+                            result: Some(Wire::PreflightResult(inspect)),
+                        }))
+                        .await
+                        .map_err(|_| Status::cancelled("closed"))?;
+                    if !matches!(
+                        events.message().await?,
+                        Some(HttpRequestHookEvent {
+                            event: Some(Event::Begin(_))
+                        })
+                    ) {
+                        return Err(Status::invalid_argument("body begin required"));
+                    }
+                    let Some(HttpRequestHookEvent {
+                        event: Some(Event::WholeBody(body)),
+                    }) = events.message().await?
+                    else {
+                        return Err(Status::invalid_argument("whole body required"));
+                    };
+                    if body.data.len() > limit as usize {
+                        return Err(Status::permission_denied("body too large"));
+                    }
+                    receipt = service.authorize(&sandbox, &head, &body.data).await?;
+                    sender
+                        .send(Ok(HttpRequestHookResult {
+                            result: Some(Wire::WholeBodyResult(HttpWholeBodyResult {
+                                body: Some(http_whole_body_result::Body::Unchanged(
+                                    HttpUnchanged {},
+                                )),
+                                ..Default::default()
+                            })),
+                        }))
+                        .await
+                        .map_err(|_| Status::cancelled("closed"))?;
+                }
+                forwarded = true;
+                // Normal ends only confirm this middleware stage. Only the
+                // response hook below records an observed upstream response.
+                if let Some(HttpRequestHookEvent {
+                    event: Some(Event::SessionEnd(end)),
+                }) = events.message().await?
+                {
+                    if end.reason != MiddlewareSessionEndReason::Normal as i32 {
+                        let _ = service.client.observed(receipt, Err(())).await;
+                    }
+                }
+                Ok::<(), Status>(())
+            };
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(30), run).await,
+                Ok(Ok(()))
+            ) && !forwarded
+            {
+                let _ = sender
+                    .send(Ok(HttpRequestHookResult {
+                        result: Some(Wire::Deny(denied("mandate_refused"))),
+                    }))
+                    .await;
+            }
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+    async fn evaluate_http_response_hook(
+        &self,
+        request: Rpc<tonic::Streaming<HttpResponseHookEvent>>,
+    ) -> std::result::Result<Response<Self::EvaluateHttpResponseHookStream>, Status> {
+        let sandbox = self
+            .authentication
+            .verify(&request)?
+            .sandbox_id
+            .ok_or_else(|| Status::permission_denied("supervisor credential required"))?;
+        let mut events = request.into_inner();
+        let service = self.clone();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            let work = async {
+                let Some(HttpResponseHookEvent {
+                    event: Some(http_response_hook_event::Event::Preflight(head)),
+                }) = events.message().await?
+                else {
+                    return Err(Status::invalid_argument("response preflight required"));
+                };
+                let context = head
+                    .context
+                    .ok_or_else(|| Status::permission_denied("context required"))?;
+                let response = head
+                    .response
+                    .ok_or_else(|| Status::invalid_argument("response required"))?;
+                if context.sandbox_id != sandbox
+                    || head.middleware_name != NAME
+                    || head.phase != SupervisorMiddlewarePhase::PreReturn as i32
+                    || !(200..=599).contains(&response.status_code)
+                {
+                    return Err(Status::permission_denied("response binding mismatch"));
+                }
+                // A stopped allocation may still deliver its in-flight result.
+                // The immutable sandbox credential and durable receipt bind it;
+                // reporting an outcome never authorizes another dispatch.
+                let receipt = service
+                    .driver
+                    .mandate_receipt(&sandbox, &context.request_id)
+                    .map_err(|_| Status::permission_denied("request not dispatched"))?;
+                service.client.observed(receipt,Ok(json!({"http_status":response.status_code,"evidence":"observed_response"}))).await.map_err(|_|Status::unavailable("outcome not recorded"))?;
+                Ok::<(), Status>(())
+            };
+            let result = if matches!(
+                tokio::time::timeout(Duration::from_secs(15), work).await,
+                Ok(Ok(()))
+            ) {
+                http_response_hook_result::Result::PreflightResult(continued())
+            } else {
+                http_response_hook_result::Result::BlockDelivery(denied("outcome_not_recorded"))
+            };
+            let _ = sender
+                .send(Ok(HttpResponseHookResult {
+                    result: Some(result),
+                }))
+                .await;
+        });
+        Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    #[test]
+    fn extension_credentials_are_pinned_scoped_and_not_bootstrap_tokens() {
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let auth = Authentication {
+            issuer: "gateway".into(),
+            audience: "authority".into(),
+            key: key.verifying_key(),
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = json!({"iss":"gateway","aud":"authority","sub":"spiffe://openshell/sandbox/immutable-id",
+            "iat":now,"exp":now+60,"jti":"unique","caller_kind":"supervisor","sandbox_id":"immutable-id"});
+        let rpc = |claims: &Value, typ: &str, key: &SigningKey| {
+            let header = URL_SAFE_NO_PAD
+                .encode(serde_json::to_vec(&json!({"alg":"EdDSA","typ":typ})).unwrap());
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+            let signed = format!("{header}.{payload}");
+            let signature = URL_SAFE_NO_PAD.encode(key.sign(signed.as_bytes()).to_bytes());
+            let mut request = Rpc::new(());
+            request.metadata_mut().insert(
+                "authorization",
+                format!("Bearer {signed}.{signature}").parse().unwrap(),
+            );
+            request
+        };
+        assert_eq!(
+            auth.verify(&rpc(&claims, "openshell-ext+jwt", &key))
+                .unwrap()
+                .sandbox_id
+                .as_deref(),
+            Some("immutable-id")
+        );
+        assert!(auth.verify(&rpc(&claims, "JWT", &key)).is_err());
+        assert!(auth
+            .verify(&rpc(
+                &claims,
+                "openshell-ext+jwt",
+                &SigningKey::from_bytes(&[43; 32])
+            ))
+            .is_err());
+        for (field, value) in [
+            ("iss", json!("other")),
+            ("aud", json!("other")),
+            ("sub", json!("display-name")),
+            ("sandbox_id", json!("other-id")),
+            ("caller_kind", json!("gateway")),
+            ("exp", json!(now)),
+            ("iat", json!(now + 3600)),
+        ] {
+            let mut bad = claims.clone();
+            bad[field] = value;
+            assert!(
+                auth.verify(&rpc(&bad, "openshell-ext+jwt", &key)).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn authority_stage_must_cover_every_inspected_route_and_run_last() {
+        use openshell_core::proto::sandbox::v1::*;
+        let launch:LaunchRequest=serde_json::from_value(json!({
+            "execution":{"namespace":"n","workload":"w","allocation_id":"a","lease_id":"l","generation":1,"node_id":"node"},
+            "driver":"docker","image":"agent","command":["agent"],"environment":{},"limits":{},
+            "policy":{"issuer":"fleet","policy_id":"p","version":1,"sha256":"aa".repeat(32)},
+            "trust":{"attestation":{"mode":"skip_non_tee"},"policy_proof":"not_required","attestation_proof":"not_required"},
+            "services":[],"mandates":{"issuer":"clawup","owner":"owner","agent":"agent","names":["budget"]}
+        })).unwrap();
+        let mut policy = SandboxPolicy::default();
+        assert!(validate_policy(&launch, &policy).is_err());
+        // Require the guard even when the policy currently has no outbound routes.
+        policy.network_middlewares.insert(
+            "authority".into(),
+            NetworkMiddlewareConfig {
+                middleware: NAME.into(),
+                order: 10,
+                on_error: "fail_closed".into(),
+                endpoints: Some(MiddlewareEndpointSelector {
+                    include: vec!["**".into()],
+                    exclude: vec![],
+                }),
+                ..Default::default()
+            },
+        );
+        assert!(validate_policy(&launch, &policy).is_ok());
+        let mut weak = policy.clone();
+        weak.network_middlewares
+            .get_mut("authority")
+            .unwrap()
+            .on_error = "fail_open".into();
+        assert!(validate_policy(&launch, &weak).is_err());
+        let mut weak = policy.clone();
+        weak.network_middlewares
+            .get_mut("authority")
+            .unwrap()
+            .endpoints
+            .as_mut()
+            .unwrap()
+            .exclude
+            .push("example.com".into());
+        assert!(validate_policy(&launch, &weak).is_err());
+        let mut weak = policy.clone();
+        let mut later = weak.network_middlewares["authority"].clone();
+        later.middleware = "mutator".into();
+        later.order = 11;
+        weak.network_middlewares.insert("later".into(), later);
+        assert!(validate_policy(&launch, &weak).is_err());
+        let mut endpoint = NetworkEndpoint {
+            host: "example.com".into(),
+            port: 443,
+            protocol: "rest".into(),
+            enforcement: 1,
+            ..Default::default()
+        };
+        for (protocol, tls, enforcement, ok) in [
+            ("rest", 0, 1, true),
+            ("rest", 1, 1, false),
+            ("rest", 0, 0, false),
+            ("tcp", 0, 1, false),
+            ("websocket", 0, 1, false),
+        ] {
+            endpoint.protocol = protocol.into();
+            endpoint.tls = tls;
+            endpoint.enforcement = enforcement;
+            policy.network_policies.insert(
+                "outbound".into(),
+                NetworkPolicyRule {
+                    endpoints: vec![endpoint.clone()],
+                    ..Default::default()
+                },
+            );
+            assert_eq!(
+                validate_policy(&launch, &policy).is_ok(),
+                ok,
+                "{protocol}/{tls}/{enforcement}"
+            );
+        }
+    }
+}
