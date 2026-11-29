@@ -688,14 +688,20 @@ pub async fn serve_configured(
         .transpose()?;
     if let Some(native) = &mut openshell {
         if let Some(config) = native.mandate_config.take() {
-            native.mandate_server = Some(
-                crate::openshell::mandates::Server::bind(
-                    config,
-                    native.driver.clone(),
-                    stop.clone(),
-                )
-                .await?,
-            );
+            match crate::openshell::mandates::Server::bind(
+                config,
+                native.driver.clone(),
+                stop.clone(),
+            )
+            .await
+            {
+                Ok(server) => native.mandate_server = Some(server),
+                // Mandate enforcement is an optional workload capability. A
+                // broken extension must not take unrelated workloads or their
+                // cleanup offline. Bound launches still require a ready server
+                // in OpenShellRuntime::provision and cannot fall back to Docker.
+                Err(error) => eprintln!("shim mandate middleware unavailable: {error}"),
+            }
         }
     }
     let socket_path = state.join("control.sock");

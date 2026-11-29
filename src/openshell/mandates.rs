@@ -44,15 +44,22 @@ const MAX_BODY: u64 = 256 * 1024;
 /// No passthrough or audit-mode route may bypass the observed HTTP boundary.
 /// This stage must be last, so earlier middleware mutations are evaluated.
 pub fn validate_policy(request: &LaunchRequest, policy: &sandbox::v1::SandboxPolicy) -> Result<()> {
-    let Some(binding) = &request.mandates else {
-        return Ok(());
-    };
-    binding.validate().map_err(|_| Error::InvalidContract)?;
     let guards: Vec<_> = policy
         .network_middlewares
         .values()
         .filter(|m| m.middleware == NAME)
         .collect();
+    let Some(binding) = &request.mandates else {
+        // Installing the extension on a node does not opt all its workloads
+        // into Mandate. Reject an accidental policy attachment before launch,
+        // rather than contacting the middleware for an unregistered workload.
+        return if guards.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::InvalidContract)
+        };
+    };
+    binding.validate().map_err(|_| Error::InvalidContract)?;
     if guards.len() != 1 {
         return Err(Error::Untrusted);
     }

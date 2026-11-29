@@ -139,7 +139,16 @@ OpenShell gateway binary (`OPENSHELL_GATEWAY_BINARY`).
 
 ## Authority execution middleware
 
-`openshell.mandates` enables `attestx/authority-v2`. It requires an operator
+Mandate enforcement is opt-in per workload: only a launch with an explicit
+`mandates` binding requires it. Unbound workloads, including ethproof, GOAT and
+film, need no Mandate credentials, service availability or network calls. Their
+existing runtime access, attestation and proof requirements still apply. A native
+policy must not attach `attestx/authority-v2` to an unbound workload; this mismatch
+is rejected before launch. Workload names do not enable or bypass enforcement.
+
+`openshell.mandates` makes `attestx/authority-v2` available on a node; it does not
+register workloads or change their policies. Omitting it leaves the Mandate
+client and server uninitialized. It requires an operator
 configured Authority URL and private token file, a pinned Authority public key,
 and the OpenShell extension JWT issuer, audience and pinned gateway key. Use
 `listen` with an IP/port; `tls_cert_file` and `tls_key_file` are required unless
@@ -158,6 +167,10 @@ mode. Raw protocols, TLS passthrough, WebSocket upgrades and unsupported streams
 are refused. The normal Docker driver cannot run a mandate-bound launch.
 
 `runtime-mandates-v2` is advertised only while the middleware server is running.
+If the optional middleware fails to initialize, the daemon continues without
+that capability so unrelated workloads and lifecycle operations remain available.
+Mandate-bound launches are refused until the middleware is available; an Authority
+outage fails their requests closed. Fixing initialization requires a daemon restart.
 It uses `trusted-rail-execution` for atomic multi-mandate authorization, exclusive
 claims, durable receipts and observed response reporting. If dispatch or outcome
 is ambiguous, budget remains consumed and the request is not resent. An HTTP
