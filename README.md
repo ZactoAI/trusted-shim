@@ -105,6 +105,7 @@ uses only what a node advertises.
 | `runtime-logs-v1` | `logs`: a runtime's output from a point in time, in windows of up to 1 MiB |
 | `runtime-isolation-v1` | `driver_options.isolation`, hardening for untrusted code; `driver_options.log`, a rotated log; and `driver_options.network: "isolated"`, the shim's network on which containers cannot reach each other |
 | `runtime-disks-v1` | `driver_options.disks`: image-file disks with a hard size, and `delete_disks`. Only on a node whose disk helper passes its check |
+| `runtime-disk-inode-ratio-v1` | A disk's `bytes_per_inode`: one file slot per that many bytes, a power of two from 1 KiB to 64 KiB, when the disk is created (4 KiB without it). Offered with `runtime-disks-v1`; the disk helper must be this release's |
 | `openshell-access-v1` | The OpenShell access layer |
 | `tee-startup-v1` | This node has a TEE driver |
 | `runtime-resume-tee-v1` | `resume` for TEE runtimes, behind a fresh admission |

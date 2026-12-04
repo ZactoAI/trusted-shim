@@ -40,6 +40,7 @@ fn a_disk_is_created_capped_grown_kept_and_deleted() {
         id: id.clone(),
         bytes,
         owner,
+        bytes_per_inode: None,
     };
     let (image, mountpoint) = (root.join(format!("{id}.img")), root.join(&id));
     let data = mountpoint.join("data");
@@ -55,6 +56,8 @@ fn a_disk_is_created_capped_grown_kept_and_deleted() {
     );
     // Sparse: an empty filesystem takes a fraction of its size on the host.
     assert!(std::fs::metadata(&image).unwrap().blocks() * 512 < MIN_BYTES / 4);
+    // A file slot per 4 KiB unless the launch names another ratio.
+    assert!(about(file_slots(&mountpoint), MIN_BYTES / 4096));
 
     let written = fill(&data.join("fill"));
     assert!(
@@ -84,4 +87,28 @@ fn a_disk_is_created_capped_grown_kept_and_deleted() {
     execute(&root, &Op::Delete { id: id.clone() }).unwrap();
     execute(&root, &Op::Delete { id: id.clone() }).unwrap();
     assert!(!mounted(&mountpoint) && !image.exists() && !mountpoint.exists());
+
+    // Created with a file slot per 16 KiB, it has a quarter as many.
+    let sparse = Op::Attach {
+        id: id.clone(),
+        bytes: MIN_BYTES,
+        owner,
+        bytes_per_inode: Some(16384),
+    };
+    execute(&root, &sparse).unwrap();
+    assert!(about(file_slots(&mountpoint), MIN_BYTES / 16384));
+    execute(&root, &Op::Delete { id: id.clone() }).unwrap();
+}
+
+/// Within 5% of `want`: mkfs rounds the slots to whole block groups.
+fn about(have: u64, want: u64) -> bool {
+    have.abs_diff(want) * 20 <= want
+}
+
+/// The file slots (inodes) of the filesystem mounted at `path`.
+fn file_slots(path: &Path) -> u64 {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut stat) }, 0);
+    stat.f_files as u64
 }

@@ -51,6 +51,18 @@ pub struct Disk {
     pub target: String,
     /// The hard size. A later launch may grow a disk, never shrink it.
     pub bytes: u64,
+    /// Bytes per file slot (ext4 inode) when the disk is created, a power of
+    /// two from 1 KiB to 64 KiB; 4 KiB without it. An existing disk keeps its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_inode: Option<u64>,
+}
+
+/// The bytes per file slot a disk is created with unless its launch names another.
+pub const DEFAULT_BYTES_PER_INODE: u64 = 4096;
+
+/// A disk's bytes per file slot, as a launch may name it.
+pub(crate) fn valid_bytes_per_inode(value: u64) -> bool {
+    value.is_power_of_two() && (1024..=65536).contains(&value)
 }
 
 impl Disk {
@@ -63,6 +75,9 @@ impl Disk {
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
             || !valid_target(&self.target)
             || !(MIN_BYTES..=MAX_BYTES).contains(&self.bytes)
+            || self
+                .bytes_per_inode
+                .is_some_and(|v| !valid_bytes_per_inode(v))
         {
             return Err(Error::InvalidContract);
         }
@@ -93,6 +108,8 @@ pub(crate) struct Attached {
     pub target: String,
     pub bytes: u64,
     pub owner: Owner,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_inode: Option<u64>,
 }
 
 impl Attached {
@@ -148,12 +165,14 @@ fn valid_id(id: &str) -> bool {
 /// The helper's operations, as its command line.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Op {
-    /// Creates the disk if it is missing, checks it, mounts it if it is not
+    /// Creates the disk if it is missing, with a file slot per
+    /// `bytes_per_inode` (4 KiB without it), checks it, mounts it if it is not
     /// mounted and grows it to `bytes`. It refuses to shrink a disk.
     Attach {
         id: String,
         bytes: u64,
         owner: Owner,
+        bytes_per_inode: Option<u64>,
     },
     /// Unmounts the disk and frees its loop device. Its data stays.
     Detach { id: String },
@@ -166,13 +185,21 @@ pub enum Op {
 impl Op {
     pub fn args(&self) -> Vec<String> {
         match self {
-            Self::Attach { id, bytes, owner } => vec![
+            Self::Attach {
+                id,
+                bytes,
+                owner,
+                bytes_per_inode,
+            } => [
                 "attach".into(),
                 id.clone(),
                 bytes.to_string(),
                 owner.uid.to_string(),
                 owner.gid.to_string(),
-            ],
+            ]
+            .into_iter()
+            .chain(bytes_per_inode.map(|v| v.to_string()))
+            .collect(),
             Self::Detach { id } => vec!["detach".into(), id.clone()],
             Self::Delete { id } => vec!["delete".into(), id.clone()],
             Self::Check => vec!["check".into()],
@@ -188,11 +215,14 @@ impl Op {
                 .ok_or(Error::InvalidContract)
         };
         let op = match args {
-            [op, id, bytes, uid, gid] if op == "attach" => Self::Attach {
-                id: id.clone(),
-                bytes: number(bytes)?,
-                owner: Owner::parse(&format!("{uid}:{gid}"))?,
-            },
+            [op, id, bytes, uid, gid, ratio @ ..] if op == "attach" && ratio.len() <= 1 => {
+                Self::Attach {
+                    id: id.clone(),
+                    bytes: number(bytes)?,
+                    owner: Owner::parse(&format!("{uid}:{gid}"))?,
+                    bytes_per_inode: ratio.first().map(number).transpose()?,
+                }
+            }
             [op, id] if op == "detach" => Self::Detach { id: id.clone() },
             [op, id] if op == "delete" => Self::Delete { id: id.clone() },
             [op] if op == "check" => return Ok(Self::Check),
@@ -202,7 +232,9 @@ impl Op {
             unreachable!("check returned above");
         };
         if !valid_id(id)
-            || matches!(&op, Self::Attach { bytes, .. } if !(MIN_BYTES..=MAX_BYTES).contains(bytes))
+            || matches!(&op, Self::Attach { bytes, bytes_per_inode, .. }
+                if !(MIN_BYTES..=MAX_BYTES).contains(bytes)
+                    || bytes_per_inode.is_some_and(|v| !valid_bytes_per_inode(v)))
         {
             return Err(Error::InvalidContract);
         }
@@ -353,7 +385,17 @@ pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
         .map_err(failed)?;
     lock.lock_exclusive().map_err(failed)?;
     match op {
-        Op::Attach { bytes, owner, .. } => attach(&p, *bytes, *owner),
+        Op::Attach {
+            bytes,
+            owner,
+            bytes_per_inode,
+            ..
+        } => attach(
+            &p,
+            *bytes,
+            *owner,
+            bytes_per_inode.unwrap_or(DEFAULT_BYTES_PER_INODE),
+        ),
         Op::Detach { .. } => detach(&p),
         Op::Delete { .. } => {
             detach(&p)?;
@@ -381,10 +423,15 @@ fn sync_dir(dir: &Path) -> std::result::Result<(), Refusal> {
         .map_err(|_| Refusal::Failed)
 }
 
-fn attach(p: &Paths, bytes: u64, owner: Owner) -> std::result::Result<(), Refusal> {
+fn attach(
+    p: &Paths,
+    bytes: u64,
+    owner: Owner,
+    bytes_per_inode: u64,
+) -> std::result::Result<(), Refusal> {
     use std::os::unix::fs::DirBuilderExt;
     if !p.image.try_exists().map_err(|_| Refusal::Failed)? {
-        create(p, bytes, owner)?;
+        create(p, bytes, owner, bytes_per_inode)?;
     }
     let size = std::fs::metadata(&p.image)
         .map_err(|_| Refusal::Failed)?
@@ -448,9 +495,14 @@ fn attach(p: &Paths, bytes: u64, owner: Owner) -> std::result::Result<(), Refusa
 }
 
 /// A new image, complete under its final name or not there at all: a sparse
-/// file, then ext4 with no reserved blocks and an inode per 4 KiB, holding
-/// only the owner's data directory.
-fn create(p: &Paths, bytes: u64, owner: Owner) -> std::result::Result<(), Refusal> {
+/// file, then ext4 with no reserved blocks and an inode per `bytes_per_inode`,
+/// holding only the owner's data directory.
+fn create(
+    p: &Paths,
+    bytes: u64,
+    owner: Owner,
+    bytes_per_inode: u64,
+) -> std::result::Result<(), Refusal> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     remove(std::fs::remove_file(&p.partial))?;
     remove(std::fs::remove_dir_all(&p.seed))?;
@@ -473,6 +525,7 @@ fn create(p: &Paths, bytes: u64, owner: Owner) -> std::result::Result<(), Refusa
         p.seed.to_str().ok_or(Refusal::Failed)?,
         p.partial.to_str().ok_or(Refusal::Failed)?,
     );
+    let ratio = bytes_per_inode.to_string();
     run(
         "mkfs.ext4",
         &[
@@ -481,7 +534,7 @@ fn create(p: &Paths, bytes: u64, owner: Owner) -> std::result::Result<(), Refusa
             "-m",
             "0",
             "-i",
-            "4096",
+            &ratio,
             "-E",
             "root_owner=0:0",
             "-d",
@@ -613,6 +666,13 @@ mod tests {
                 id: id.clone(),
                 bytes: MIN_BYTES,
                 owner,
+                bytes_per_inode: None,
+            },
+            Op::Attach {
+                id: id.clone(),
+                bytes: MIN_BYTES,
+                owner,
+                bytes_per_inode: Some(8192),
             },
             Op::Detach { id: id.clone() },
             Op::Delete { id: id.clone() },
@@ -630,6 +690,9 @@ mod tests {
             args(&["attach", &id, "67108864", "-1", "1000"]),
             args(&["attach", &id, "67108864", "4294967295", "1000"]),
             args(&["attach", &id, &(MAX_BYTES + 1).to_string(), "1000", "1000"]),
+            args(&["attach", &id, "67108864", "1000", "1000", "3000"]),
+            args(&["attach", &id, "67108864", "1000", "1000", "512"]),
+            args(&["attach", &id, "67108864", "1000", "1000", "8192", "1"]),
             args(&["detach", &short]),
             args(&["detach", &upper]),
             args(&["detach", "../etc"]),
@@ -684,8 +747,23 @@ mod tests {
             name: name.into(),
             target: target.into(),
             bytes,
+            bytes_per_inode: None,
         };
         disk("home", "/home/agent", MIN_BYTES).validate().unwrap();
+        let ratio = |v| Disk {
+            bytes_per_inode: Some(v),
+            ..disk("home", "/home", MIN_BYTES)
+        };
+        for good in [1024, 8192, 65536] {
+            ratio(good).validate().unwrap();
+        }
+        for bad in [0, 512, 3000, 131072] {
+            assert!(ratio(bad).validate().is_err(), "{bad}");
+        }
+        // A launch without it serializes as before.
+        assert!(!serde_json::to_string(&disk("home", "/home", MIN_BYTES))
+            .unwrap()
+            .contains("bytes_per_inode"));
         disk("cache-2", "/var/cache/x", MAX_BYTES)
             .validate()
             .unwrap();
@@ -719,6 +797,7 @@ mod tests {
             target: "/home".into(),
             bytes: MIN_BYTES,
             owner: Owner { uid: 1, gid: 1 },
+            bytes_per_inode: None,
         };
         assert_eq!(attached.source(), Path::new(ROOT).join(&a).join("data"));
     }
