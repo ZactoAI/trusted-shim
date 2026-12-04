@@ -648,12 +648,13 @@ async fn real_docker_runs_to_completion_and_reports_how_it_ended() {
     driver.delete(&job.execution).await.unwrap();
     assert!(!docker(&["inspect", &name]).status.success());
 
-    // A run past its memory limit reports that the OOM killer ended it.
+    // A run past its memory limit reports that the OOM killer ended it. The
+    // main process is the only one, so the killer cannot pick another.
     let mut oom = request(&format!("job-oom-{id}"));
     oom.command = [
         "sh",
         "-c",
-        "a=$(head -c 134217728 /dev/zero | tr '\\0' x); echo ${#a}",
+        "exec awk 'BEGIN { s = \"x\"; while (1) s = s s }'",
     ]
     .map(String::from)
     .into();
@@ -707,17 +708,18 @@ async fn real_docker_logs_are_read_in_bounded_windows_without_loss_or_repeats() 
     let driver = DockerDriver::new(&state, "test-node".into()).unwrap();
     let id = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
 
-    // Both streams, in order, then only what came after.
+    // Both streams, in order, then only what came after. Docker copies the two
+    // streams separately, so lines written at once may land in either order.
     let mut r = request(&format!("logs-{id}"));
     r.command = [
         "sh",
         "-c",
-        "echo out; echo err >&2; sleep 1; echo later; sleep 300",
+        "echo out; sleep 0.2; echo err >&2; sleep 1; echo later; sleep 300",
     ]
     .map(String::from)
     .into();
     driver.launch(&r).await.unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
     let (lines, next, more) = read_logs(&driver, &r, None).await;
     assert_eq!(lines, ["out", "err"]);
     assert!(!more);
