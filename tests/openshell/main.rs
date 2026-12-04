@@ -1301,6 +1301,7 @@ async fn native_dispatch_at_remote(via_daemon: bool, broken_mandates: bool) {
                 let stopped = stop.clone();
                 let config = DaemonConfig {
                     machine: Default::default(),
+                    disks: None,
                     openshell: Some(OpenShellConfig {
                         // Missing extension credentials must not prevent an
                         // unrelated workload from launching or being recovered.
