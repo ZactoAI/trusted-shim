@@ -1025,6 +1025,7 @@ impl DockerDriver {
             id: d.id.clone(),
             bytes: d.bytes,
             owner: d.owner,
+            bytes_per_inode: d.bytes_per_inode,
         })
         .await
     }
@@ -1050,6 +1051,7 @@ impl DockerDriver {
                 target: d.target.clone(),
                 bytes: d.bytes,
                 owner,
+                bytes_per_inode: d.bytes_per_inode,
             })
             .collect())
     }

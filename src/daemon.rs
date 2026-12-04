@@ -407,10 +407,9 @@ impl Daemon {
                     }
                 }
                 if self.driver.as_ref().is_some_and(DockerDriver::has_disks) {
-                    value["features"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push(json!("runtime-disks-v1"));
+                    let features = value["features"].as_array_mut().unwrap();
+                    features.push(json!("runtime-disks-v1"));
+                    features.push(json!("runtime-disk-inode-ratio-v1"));
                 }
                 if self.tee.is_some() {
                     value["features"]
