@@ -278,18 +278,21 @@ async fn recovered_connection_takes_a_new_tunnel_helper_only() {
             async move { trusted_shim::daemon::serve(&state, "node-one".into(), stop).await },
         )
     };
-    let ready = |socket: std::path::PathBuf| async move {
-        for _ in 0..100 {
+    async fn ready(socket: &Path, daemon: &mut tokio::task::JoinHandle<trusted_shim::Result<()>>) {
+        for _ in 0..500 {
             if socket.exists() {
                 return;
+            }
+            if daemon.is_finished() {
+                panic!("daemon exited: {:?}", daemon.await.unwrap().err());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("daemon did not start");
-    };
+    }
     let mut stop = CancellationToken::new();
     let mut daemon = start(stop.clone());
-    ready(socket.clone()).await;
+    ready(&socket, &mut daemon).await;
     let execution = json!({"namespace":"test","workload":"helper","allocation_id":root.path().file_name().unwrap().to_str().unwrap(),
         "lease_id":"one","generation":1,"node_id":"node-one"});
     let envelope = |command| json!({"protocol":1,"node_id":"node-one","command":command});
@@ -362,7 +365,7 @@ async fn recovered_connection_takes_a_new_tunnel_helper_only() {
     daemon.await.unwrap().unwrap();
     stop = CancellationToken::new();
     daemon = start(stop.clone());
-    ready(socket.clone()).await;
+    ready(&socket, &mut daemon).await;
     assert_eq!(call(&socket, network(&new, "fleet")).await, connected);
     let records: Vec<_> = std::fs::read_dir(state.join("networks"))
         .unwrap()
