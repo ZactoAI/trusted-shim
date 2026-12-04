@@ -70,6 +70,55 @@ of Docker's own modes (`bridge`, `default`, `container:ID`). A chosen network is
 part of the committed launch, and inspect refuses a container whose network
 differs.
 
+The shim's own network, `isolated`, is a bridge named `trusted-shim` with
+inter-container traffic off. It has egress like the default network, and the
+shim publishes the port on host loopback, but containers on it cannot reach
+each other. The shim makes it on first use and checks on every launch that it
+is still a bridge with egress and that setting off; a network of that name with
+anything else fails the launch.
+
+### Isolation
+
+A launch with `isolation` runs code its operator does not control. Every
+capability is dropped except those it lists, each from Docker's default set;
+`no-new-privileges` stops setuid binaries from gaining any; and `pids` bounds
+processes and threads. `read_only_root` leaves the container writable only at its
+tmpfs mounts, disks and volumes. A tmpfs mount has a size, and its pages count
+against the memory limit. Inspect checks each setting, as it checks limits.
+
+### Logs on disk
+
+`log` rotates the container's own log, Docker's json-file, at `bytes`, keeping
+`files` files, so a chatty container never fills the node's disk. Without it the
+container gets the daemon's default log, which may not rotate. Inspect checks it.
+
+### Disks
+
+A disk is an allocation's writable storage with a hard size: a sparse ext4
+image, loop-mounted on the host and bound into the container. Writes past its
+size fail with ENOSPC inside the container and never fill the host's disk;
+deleted data goes back to the host, since the mount discards freed blocks. Its
+owner is the launch's numeric `user`, `uid:gid`, which owns the disk's data
+directory when the disk is made.
+
+The disk belongs to the allocation, not to one generation. A later generation
+that names it again gets the same data, and may grow it while it runs but never
+shrink it. A launch that no longer names a disk deletes it, and `delete_disks`
+deletes the rest once the allocation's last generation is cleaned up. Cleanup
+alone only unmounts a disk.
+
+Docker binds the data directory inside the mounted filesystem, which does not
+exist unless the disk is mounted, so a container never writes to the host's disk
+in its place. The shim mounts each disk before it creates or starts a
+container, since nothing is mounted after a reboot; before mounting, the helper
+checks the filesystem with `e2fsck -p`.
+
+The shim is not root, and Docker's volume driver can't loop-mount, so a root
+helper, `trusted-shim-disk`, run through `sudo -n`, owns the images and mounts.
+It takes one of three operations (attach, detach, delete) on a disk id the shim
+derived, and keeps each image complete under its final name or not there at
+all.
+
 ### Runs to completion
 
 A batch job is a run to completion: it has no port or services, and it ends when

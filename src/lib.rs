@@ -16,6 +16,7 @@ pub mod admission;
 pub mod attestation;
 pub mod daemon;
 pub mod data_plane;
+pub mod disk;
 pub mod docker;
 pub mod ledger;
 pub mod ledger_transport;

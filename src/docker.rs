@@ -50,7 +50,184 @@ pub struct DockerOptions {
     /// status and logs, until `delete`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub run_to_completion: bool,
+    /// The container's log rotates. Unset, it is the daemon's default log.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log: Option<LogLimit>,
+    /// Hardening for code the node's operator does not control.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Isolation>,
+    /// Image-file disks: writable storage with a hard size. They need a
+    /// numeric `user`, `uid:gid`, which owns them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<crate::disk::Disk>,
 }
+
+/// Docker's json-file log of the container's output, rotated: the shim's
+/// `logs` reads it, and it never grows past `bytes` times `files`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogLimit {
+    /// A file rotates at this size ...
+    pub bytes: u64,
+    /// ... and this many are kept.
+    pub files: u32,
+}
+
+impl LogLimit {
+    fn validate(&self) -> Result<()> {
+        if !(1 << 20..=1 << 30).contains(&self.bytes) || !(1..=16).contains(&self.files) {
+            return Err(Error::InvalidContract);
+        }
+        Ok(())
+    }
+
+    fn args(&self) -> [String; 3] {
+        [
+            "--log-driver=json-file".into(),
+            format!("--log-opt=max-size={}", self.bytes),
+            format!("--log-opt=max-file={}", self.files),
+        ]
+    }
+
+    /// Whether a container's `HostConfig.LogConfig` is exactly this.
+    fn holds(&self, config: &Value) -> bool {
+        config["Type"] == "json-file"
+            && config["Config"]
+                == json!({"max-size": self.bytes.to_string(), "max-file": self.files.to_string()})
+    }
+}
+
+/// Hardening for a container that runs code its operator does not control.
+/// It drops every capability but those listed, forbids gaining privileges,
+/// bounds processes, and may make the root filesystem read-only. Docker reports each setting, and `status` checks
+/// them all before anything starts.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Isolation {
+    /// The container writes only to its tmpfs mounts, disks and volumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_root: bool,
+    /// tmpfs mounts by container path, each with its size in bytes. Their
+    /// pages count against the container's memory limit.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub tmpfs: std::collections::BTreeMap<String, u64>,
+    /// Capabilities kept, each from Docker's default set, such as
+    /// `NET_BIND_SERVICE`. Every other one is dropped.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub capabilities: std::collections::BTreeSet<String>,
+    /// The most processes and threads at once.
+    pub pids: u32,
+}
+
+/// Docker's default capability set: isolation keeps some of it, never more.
+const DEFAULT_CAPABILITIES: [&str; 14] = [
+    "AUDIT_WRITE",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "MKNOD",
+    "NET_BIND_SERVICE",
+    "NET_RAW",
+    "SETFCAP",
+    "SETGID",
+    "SETPCAP",
+    "SETUID",
+    "SYS_CHROOT",
+];
+
+impl Isolation {
+    fn validate(&self) -> Result<()> {
+        if !(16..=1 << 20).contains(&self.pids)
+            || self.tmpfs.len() > 16
+            || self.tmpfs.iter().any(|(target, bytes)| {
+                !crate::disk::valid_target(target) || !(1 << 20..=1 << 40).contains(bytes)
+            })
+            || self
+                .capabilities
+                .iter()
+                .any(|c| !DEFAULT_CAPABILITIES.contains(&c.as_str()))
+        {
+            return Err(Error::InvalidContract);
+        }
+        Ok(())
+    }
+
+    /// Docker's options for a tmpfs mount, as `docker inspect` reports them.
+    fn tmpfs_options(bytes: u64) -> String {
+        format!("size={bytes},mode=1777,nosuid,nodev")
+    }
+
+    fn args(&self) -> Vec<String> {
+        let mut args = vec![
+            "--cap-drop=ALL".into(),
+            "--security-opt=no-new-privileges".into(),
+            format!("--pids-limit={}", self.pids),
+        ];
+        args.extend(
+            self.capabilities
+                .iter()
+                .map(|c| format!("--cap-add=CAP_{c}")),
+        );
+        if self.read_only_root {
+            args.push("--read-only".into());
+        }
+        args.extend(
+            self.tmpfs
+                .iter()
+                .map(|(target, bytes)| format!("--tmpfs={target}:{}", Self::tmpfs_options(*bytes))),
+        );
+        args
+    }
+
+    /// Whether a container's `HostConfig` has exactly this isolation.
+    fn holds(&self, host: &Value) -> bool {
+        // Docker names a capability with or without its `CAP_` prefix.
+        let names = |v: &Value| -> Option<std::collections::BTreeSet<String>> {
+            v.as_array().map_or(Some(Default::default()), |list| {
+                list.iter()
+                    .map(|c| {
+                        let c = c.as_str()?.to_ascii_uppercase();
+                        Some(c.strip_prefix("CAP_").unwrap_or(&c).to_owned())
+                    })
+                    .collect()
+            })
+        };
+        let tmpfs: std::collections::BTreeMap<String, String> = self
+            .tmpfs
+            .iter()
+            .map(|(target, bytes)| (target.clone(), Self::tmpfs_options(*bytes)))
+            .collect();
+        names(&host["CapDrop"]).is_some_and(|d| d.len() == 1 && d.contains("ALL"))
+            && names(&host["CapAdd"]).as_ref() == Some(&self.capabilities)
+            && host["SecurityOpt"].as_array().is_some_and(|opts| {
+                opts.iter().any(|o| {
+                    matches!(
+                        o.as_str(),
+                        Some(
+                            "no-new-privileges"
+                                | "no-new-privileges:true"
+                                | "no-new-privileges=true"
+                        )
+                    )
+                })
+            })
+            && host["PidsLimit"].as_u64() == Some(u64::from(self.pids))
+            && host["ReadonlyRootfs"].as_bool().unwrap_or(false) == self.read_only_root
+            && serde_json::from_value::<std::collections::BTreeMap<String, String>>(
+                if host["Tmpfs"].is_null() {
+                    json!({})
+                } else {
+                    host["Tmpfs"].clone()
+                },
+            )
+            .is_ok_and(|t| t == tmpfs)
+    }
+}
+
+/// The network `NetworkMode::Isolated` names. The shim makes it.
+pub const ISOLATED_NETWORK: &str = "trusted-shim";
 
 /// A network other than Docker's default bridge.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -68,6 +245,10 @@ pub enum NetworkMode {
     /// filtering proxy gives a job a short list of hosts. Nothing reaches the
     /// container through the shim: no published port and no services.
     Named(String),
+    /// The shim's own bridge network, `trusted-shim`, on which containers
+    /// cannot reach each other. Like the default network it has egress, and
+    /// the shim publishes `port` on host loopback.
+    Isolated,
 }
 
 impl NetworkMode {
@@ -77,7 +258,14 @@ impl NetworkMode {
             Self::None => "none",
             Self::Host => "host",
             Self::Named(name) => name,
+            Self::Isolated => ISOLATED_NETWORK,
         }
+    }
+
+    /// Whether the shim publishes the container's port on host loopback:
+    /// on the default network and its own, which it made.
+    fn publishes(network: Option<&Self>) -> bool {
+        matches!(network, None | Some(Self::Isolated))
     }
 
     /// A name Docker takes for a user-defined network. Its own modes (`bridge`,
@@ -87,7 +275,7 @@ impl NetworkMode {
         bytes.next().is_some_and(|b| b.is_ascii_alphanumeric())
             && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
             && name.len() <= 63
-            && !["none", "host", "bridge", "default"].contains(&name)
+            && !["none", "host", "bridge", "default", ISOLATED_NETWORK].contains(&name)
     }
 }
 
@@ -123,6 +311,13 @@ struct Record {
     /// Omitted when false, so existing journals keep their bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     run_to_completion: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    log: Option<LogLimit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    isolation: Option<Isolation>,
+    /// The allocation's disks as this generation launched them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disks: Vec<crate::disk::Attached>,
 }
 
 /// A window of a runtime's output, from `DockerDriver::read_logs`.
@@ -144,6 +339,8 @@ pub struct RuntimeLogs {
 pub struct DockerDriver {
     state: PathBuf,
     node_id: String,
+    /// The root helper for image-file disks, where the node has one.
+    disks: Option<crate::disk::Helper>,
 }
 
 /// Docker's accepted `--cpu-shares` range on Linux.
@@ -260,8 +457,10 @@ impl DockerDriver {
         }))
     }
     pub(crate) fn validate_launch(&self, request: &LaunchRequest) -> Result<DockerOptions> {
-        self.slot(&request.execution)?;
-        Self::options(request)
+        let slot = self.slot(&request.execution)?;
+        let options = Self::options(request)?;
+        self.resolve_disks(&slot, &options)?;
+        Ok(options)
     }
 
     pub(crate) fn has_allocations(state: &Path) -> Result<bool> {
@@ -617,6 +816,7 @@ impl DockerDriver {
         }
         // Re-checks the committed limits before anything is started again.
         Self::status(&slot, &record, Some(&container))?;
+        self.attach_disks(&record).await?;
         Self::docker(&["start".into(), id]).await?;
         Ok(())
     }
@@ -635,6 +835,7 @@ impl DockerDriver {
         let (record, container) = self.resumable(&slot, execution).await?;
         // Re-checks the committed limits before anything is started again.
         if Self::status(&slot, &record, Some(&container))?.state == RuntimeState::Stopped {
+            self.attach_disks(&record).await?;
             Self::docker(&["start".into(), Self::name(&slot)]).await?;
         }
         Self::status(
@@ -784,7 +985,136 @@ impl DockerDriver {
         if available(fs::metadata(&state))?.permissions().mode() & 0o077 != 0 {
             return Err(Error::InvalidContract);
         }
-        Ok(Self { state, node_id })
+        Ok(Self {
+            state,
+            node_id,
+            disks: None,
+        })
+    }
+
+    /// Launches may ask for image-file disks, which `helper` attaches.
+    pub fn with_disks(mut self, helper: crate::disk::Helper) -> Self {
+        self.disks = Some(helper);
+        self
+    }
+
+    pub fn has_disks(&self) -> bool {
+        self.disks.is_some()
+    }
+
+    /// Runs the disk helper's `op` for each of `disks`.
+    async fn each_disk(
+        &self,
+        disks: &[crate::disk::Attached],
+        op: impl Fn(&crate::disk::Attached) -> crate::disk::Op,
+    ) -> Result<()> {
+        if disks.is_empty() {
+            return Ok(());
+        }
+        let helper = self.disks.as_ref().ok_or(Error::Unsupported)?;
+        for disk in disks {
+            helper.run(&op(disk)).await?;
+        }
+        Ok(())
+    }
+
+    /// Mounts each disk, creating or growing it, before a container that
+    /// binds it is created or started: after a reboot nothing is mounted.
+    async fn attach_disks(&self, record: &Record) -> Result<()> {
+        self.each_disk(&record.disks, |d| crate::disk::Op::Attach {
+            id: d.id.clone(),
+            bytes: d.bytes,
+            owner: d.owner,
+        })
+        .await
+    }
+
+    /// The allocation's disks for this launch.
+    fn resolve_disks(
+        &self,
+        slot: &str,
+        options: &DockerOptions,
+    ) -> Result<Vec<crate::disk::Attached>> {
+        if options.disks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.disks.is_none() {
+            return Err(Error::Unsupported);
+        }
+        let owner = crate::disk::Owner::parse(options.user.as_deref().unwrap_or_default())?;
+        Ok(options
+            .disks
+            .iter()
+            .map(|d| crate::disk::Attached {
+                id: crate::disk::id(slot, &d.name),
+                target: d.target.clone(),
+                bytes: d.bytes,
+                owner,
+            })
+            .collect())
+    }
+
+    /// Deletes the disks of a cleaned-up allocation, which keeps them for a
+    /// later generation until then. Only the last generation's cleanup
+    /// record qualifies, after its container is gone.
+    pub async fn delete_disks(&self, execution: &ExecutionIdentity) -> Result<()> {
+        let slot = self.slot(execution)?;
+        let _lock = self.lock(&slot).await?;
+        let mut record = self.owned(&slot, execution)?;
+        if record.phase != Phase::Deleted || Self::container(&slot, &record).await?.is_some() {
+            return Err(Error::Ownership);
+        }
+        self.each_disk(&record.disks, |d| crate::disk::Op::Delete {
+            id: d.id.clone(),
+        })
+        .await?;
+        if !record.disks.is_empty() {
+            record.disks.clear();
+            self.save(&slot, &record)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the shim's isolated network once, and checks on every use that
+    /// it is still a bridge with egress on which containers can't reach
+    /// each other.
+    async fn isolated_network() -> Result<()> {
+        const ICC: &str = "com.docker.network.bridge.enable_icc";
+        let listed = Self::docker(&[
+            "network".into(),
+            "ls".into(),
+            "--format".into(),
+            "{{.Name}}".into(),
+        ])
+        .await?;
+        if !String::from_utf8_lossy(&listed)
+            .lines()
+            .any(|name| name == ISOLATED_NETWORK)
+        {
+            // A concurrent launch may make it first; the inspection decides.
+            let _ = Self::docker(&[
+                "network".into(),
+                "create".into(),
+                "--driver=bridge".into(),
+                format!("--opt={ICC}=false"),
+                "--label=trusted-shim.network=isolated".into(),
+                ISOLATED_NETWORK.into(),
+            ])
+            .await;
+        }
+        let bytes =
+            Self::docker(&["network".into(), "inspect".into(), ISOLATED_NETWORK.into()]).await?;
+        let networks: Vec<Value> =
+            serde_json::from_slice(&bytes).map_err(|_| Error::Unavailable)?;
+        match networks.as_slice() {
+            [n] if n["Driver"] == "bridge"
+                && n["Internal"] != true
+                && n["Options"][ICC] == "false" =>
+            {
+                Ok(())
+            }
+            _ => Err(Error::Untrusted),
+        }
     }
 
     fn slot(&self, e: &ExecutionIdentity) -> Result<String> {
@@ -957,9 +1287,26 @@ impl DockerDriver {
         } else {
             r.limits.clone()
         };
-        // A chosen network is part of the committed launch, like its limits.
-        if let (Some(v), Some(network)) = (container, &r.network) {
-            if v["HostConfig"]["NetworkMode"] != network.docker() {
+        // A chosen network, isolation and disks are part of the committed
+        // launch, like its limits.
+        if let Some(v) = container {
+            let host = &v["HostConfig"];
+            if r.network
+                .as_ref()
+                .is_some_and(|network| host["NetworkMode"] != network.docker())
+                || r.log.as_ref().is_some_and(|l| !l.holds(&host["LogConfig"]))
+                || r.isolation.as_ref().is_some_and(|i| !i.holds(host))
+                || !r.disks.iter().all(|disk| {
+                    host["Mounts"].as_array().is_some_and(|mounts| {
+                        mounts.iter().any(|m| {
+                            m["Type"] == "bind"
+                                && m["Source"] == disk.source().to_string_lossy().as_ref()
+                                && m["Target"] == disk.target.as_str()
+                                && m["ReadOnly"] != true
+                        })
+                    })
+                })
+            {
                 return Err(Error::Untrusted);
             }
         }
@@ -1095,6 +1442,32 @@ impl DockerDriver {
         if options.run_to_completion && surface {
             return Err(Error::InvalidContract);
         }
+        if let Some(log) = &options.log {
+            log.validate()?;
+        }
+        if let Some(isolation) = &options.isolation {
+            isolation.validate()?;
+        }
+        // Each container path holds one mount.
+        let mut targets = std::collections::HashSet::new();
+        for disk in &options.disks {
+            disk.validate()?;
+            if !targets.insert(disk.target.as_str())
+                || options.disks.iter().filter(|d| d.name == disk.name).count() > 1
+            {
+                return Err(Error::InvalidContract);
+            }
+        }
+        if options
+            .isolation
+            .iter()
+            .flat_map(|i| i.tmpfs.keys())
+            .any(|t| !targets.insert(t.as_str()))
+            || !options.disks.is_empty()
+                && crate::disk::Owner::parse(options.user.as_deref().unwrap_or_default()).is_err()
+        {
+            return Err(Error::InvalidContract);
+        }
         let mut names = std::collections::HashSet::new();
         for service in &request.services {
             if service.id.namespace != request.execution.namespace
@@ -1174,7 +1547,10 @@ impl DockerDriver {
         if let Some(network) = &options.network {
             args.push(format!("--network={}", network.docker()));
         }
-        if let Some(port) = r.port.filter(|_| options.network.is_none()) {
+        if let Some(port) = r
+            .port
+            .filter(|_| NetworkMode::publishes(options.network.as_ref()))
+        {
             args.extend([
                 "--publish".into(),
                 format!(
@@ -1201,6 +1577,21 @@ impl DockerDriver {
         for v in &options.volumes {
             args.extend(["--volume".into(), v.clone()]);
         }
+        if let Some(log) = &options.log {
+            args.extend(log.args());
+        }
+        if let Some(isolation) = &options.isolation {
+            args.extend(isolation.args());
+        }
+        // A bind that fails when its source is missing, unlike `--volume`:
+        // an unmounted disk never becomes a directory on the host's disk.
+        for disk in &r.disks {
+            args.push(format!(
+                "--mount=type=bind,source={},target={}",
+                disk.source().display(),
+                disk.target
+            ));
+        }
         args.extend(["--".into(), request.image.clone()]);
         args.extend(request.command.clone());
         args
@@ -1224,6 +1615,7 @@ impl RuntimeDriver for DockerDriver {
                 r
             }
             prior => {
+                let disks = self.resolve_disks(&slot, &options)?;
                 if let Some(old) = prior {
                     if old.phase != Phase::Deleted
                         || request.execution.generation <= old.execution.generation
@@ -1231,6 +1623,15 @@ impl RuntimeDriver for DockerDriver {
                     {
                         return Err(Error::Ownership);
                     }
+                    // A disk lives while the allocation's generations name it.
+                    let dropped: Vec<_> = old
+                        .disks
+                        .iter()
+                        .filter(|d| !disks.iter().any(|n| n.id == d.id))
+                        .cloned()
+                        .collect();
+                    self.each_disk(&dropped, |d| crate::disk::Op::Delete { id: d.id.clone() })
+                        .await?;
                 }
                 let r = Record {
                     execution: request.execution.clone(),
@@ -1248,6 +1649,9 @@ impl RuntimeDriver for DockerDriver {
                     ingress: options.ingress.clone(),
                     network: options.network.clone(),
                     run_to_completion: options.run_to_completion,
+                    log: options.log.clone(),
+                    isolation: options.isolation.clone(),
+                    disks,
                 };
                 self.save(&slot, &r)?;
                 r
@@ -1269,7 +1673,13 @@ impl RuntimeDriver for DockerDriver {
             {
                 return Err(Error::Unsupported);
             }
+            // Also for a container a lost call created: after a reboot its
+            // disks are not mounted, and its start would fail without them.
+            self.attach_disks(&record).await?;
             if container.is_none() {
+                if record.network == Some(NetworkMode::Isolated) {
+                    Self::isolated_network().await?;
+                }
                 let mut env_file = available(tempfile::NamedTempFile::new_in(&self.state))?;
                 for (key, value) in &request.environment {
                     available(writeln!(env_file, "{key}={value}"))?;
@@ -1383,6 +1793,9 @@ impl RuntimeDriver for DockerDriver {
                 ingress: Default::default(),
                 network: None,
                 run_to_completion: false,
+                log: None,
+                isolation: None,
+                disks: Vec::new(),
             },
         };
         drop(self.drain_network(execution).await?);
@@ -1411,6 +1824,9 @@ impl RuntimeDriver for DockerDriver {
         if Self::container(&slot, &r).await?.is_some() {
             return Err(Error::Unavailable);
         }
+        // The data stays for a later generation; see `delete_disks`.
+        self.each_disk(&r.disks, |d| crate::disk::Op::Detach { id: d.id.clone() })
+            .await?;
         self.release_port(&r)?;
         Ok(())
     }
@@ -1447,6 +1863,9 @@ mod tests {
             ingress: Default::default(),
             network: None,
             run_to_completion: false,
+            log: None,
+            isolation: None,
+            disks: Vec::new(),
         }
     }
 
@@ -1629,6 +2048,9 @@ mod network_tests {
             ingress: options.ingress.clone(),
             network: options.network.clone(),
             run_to_completion: options.run_to_completion,
+            log: options.log.clone(),
+            isolation: options.isolation.clone(),
+            disks: Vec::new(),
         }
     }
 
@@ -1800,6 +2222,9 @@ mod completion_tests {
             ingress: Default::default(),
             network: None,
             run_to_completion,
+            log: None,
+            isolation: None,
+            disks: Vec::new(),
         }
     }
 
@@ -1928,5 +2353,294 @@ mod log_tests {
             read_output(sh("echo secret-detail >&2; exit 1"), 1024).await,
             Err(Error::Unavailable)
         ));
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+
+    fn request(driver_options: Value, services: Value) -> LaunchRequest {
+        serde_json::from_value(json!({
+            "execution": {"namespace":"test", "workload":"docker", "allocation_id":"unit",
+                "lease_id":"one", "generation":1, "node_id":"test-node"},
+            "driver":"docker", "image":"alpine:3.21", "command":["sleep","300"],
+            "environment":{}, "limits":{"cpu_millicores":250,"memory_bytes":33554432},
+            "policy":{"issuer":"test","policy_id":"no-policy-claim","version":0,"sha256":""},
+            "trust":{"attestation":{"mode":"skip_non_tee"},"policy_proof":"not_required",
+                "attestation_proof":"not_required"},
+            "services":services, "driver_options":driver_options
+        }))
+        .unwrap()
+    }
+
+    fn app() -> Value {
+        json!([{"id":{"namespace":"test","workload":"docker","service":"app"},
+            "endpoint_ref":"app","protocol":"http1"}])
+    }
+
+    fn isolation() -> Value {
+        json!({"read_only_root":true,"tmpfs":{"/tmp":16777216},"capabilities":["NET_BIND_SERVICE"],
+            "pids":256})
+    }
+
+    fn log() -> Value {
+        json!({"bytes":1048576,"files":2})
+    }
+
+    fn home() -> Value {
+        json!([{"name":"home","target":"/home/agent","bytes":268435456}])
+    }
+
+    /// A driver whose disk helper is `/usr/bin/true`: root's, and harmless.
+    fn driver(dir: &tempfile::TempDir) -> DockerDriver {
+        DockerDriver::new(dir.path().join("state"), "test-node".into())
+            .unwrap()
+            .with_disks(
+                crate::disk::Helper::open(&crate::disk::DiskConfig {
+                    helper: "/usr/bin/true".into(),
+                })
+                .unwrap(),
+            )
+    }
+
+    fn record(driver: &DockerDriver, request: &LaunchRequest) -> (Record, DockerOptions) {
+        let options = driver.validate_launch(request).unwrap();
+        let slot = driver.slot(&request.execution).unwrap();
+        let record = Record {
+            execution: request.execution.clone(),
+            request_sha256: hash(request).unwrap(),
+            limits: request.limits.clone(),
+            phase: Phase::Running,
+            stop_timeout_s: 1,
+            port: options.port,
+            allocated_port: false,
+            services: request.services.clone(),
+            ingress: options.ingress.clone(),
+            network: options.network.clone(),
+            run_to_completion: options.run_to_completion,
+            log: options.log.clone(),
+            isolation: options.isolation.clone(),
+            disks: driver.resolve_disks(&slot, &options).unwrap(),
+        };
+        (record, options)
+    }
+
+    /// What `docker inspect` reports for a container created with `args`.
+    fn container(record: &Record) -> Value {
+        let mut host = json!({"NanoCpus":250_000_000u64, "Memory":33_554_432u64,
+            "MemorySwap":33_554_432u64, "CpuShares":0, "CapDrop":["ALL"],
+            "CapAdd":["CAP_NET_BIND_SERVICE"], "SecurityOpt":["no-new-privileges"],
+            "PidsLimit":256, "ReadonlyRootfs":true,
+            "Tmpfs":{"/tmp":"size=16777216,mode=1777,nosuid,nodev"},
+            "LogConfig":{"Type":"json-file","Config":{"max-size":"1048576","max-file":"2"}}});
+        if let Some(network) = &record.network {
+            host["NetworkMode"] = json!(network.docker());
+        }
+        host["Mounts"] = record
+            .disks
+            .iter()
+            .map(|d| json!({"Type":"bind","Source":d.source(),"Target":d.target}))
+            .collect();
+        json!({"State":{"Status":"running"},"HostConfig":host})
+    }
+
+    #[test]
+    fn isolation_is_bounded_and_mounts_do_not_overlap() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(&dir);
+        let with = |patch: Value| {
+            let mut i = isolation();
+            for (k, v) in patch.as_object().unwrap() {
+                i[k] = v.clone();
+            }
+            request(
+                json!({"isolation":i,"user":"1000:1000","disks":home()}),
+                json!([]),
+            )
+        };
+        driver.validate_launch(&with(json!({}))).unwrap();
+        driver
+            .validate_launch(&with(
+                json!({"read_only_root":false,"tmpfs":{},"capabilities":[]}),
+            ))
+            .unwrap();
+        for (case, bad) in [
+            with(json!({"pids":15})),
+            with(json!({"pids":2_000_000})),
+            request(json!({"log":{"bytes":1024,"files":2}}), json!([])),
+            request(json!({"log":{"bytes":1048576,"files":0}}), json!([])),
+            request(json!({"log":{"bytes":1048576,"files":17}}), json!([])),
+            request(json!({"log":{"bytes":1048576}}), json!([])),
+            with(json!({"capabilities":["SYS_ADMIN"]})),
+            with(json!({"capabilities":["CAP_CHOWN"]})),
+            with(json!({"tmpfs":{"tmp":16777216}})),
+            with(json!({"tmpfs":{"/tmp":1024}})),
+            with(json!({"tmpfs":{"/tmp:rw":16777216}})),
+            // A tmpfs and a disk at one path.
+            with(json!({"tmpfs":{"/home/agent":16777216}})),
+            // Isolation has no unknown or missing settings.
+            request(json!({"isolation":{"read_only_root":true}}), json!([])),
+            request(json!({"isolation":{"pids":256,"seccomp":"x"}}), json!([])),
+            // A disk needs a numeric owner, and one mount per name and path.
+            request(json!({"disks":home()}), json!([])),
+            request(json!({"user":"agent","disks":home()}), json!([])),
+            request(json!({"user":"1000","disks":home()}), json!([])),
+            request(
+                json!({"user":"1:1","disks":[{"name":"a","target":"/a","bytes":67108864},
+                    {"name":"a","target":"/b","bytes":67108864}]}),
+                json!([]),
+            ),
+            request(
+                json!({"user":"1:1","disks":[{"name":"a","target":"/a","bytes":67108864},
+                    {"name":"b","target":"/a","bytes":67108864}]}),
+                json!([]),
+            ),
+            // The shim's network is not an administrator's named one.
+            request(json!({"network":{"named":ISOLATED_NETWORK}}), json!([])),
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                matches!(driver.validate_launch(bad), Err(Error::InvalidContract)),
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn disks_need_the_nodes_helper() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = DockerDriver::new(dir.path().join("plain"), "test-node".into()).unwrap();
+        let launch = request(json!({"user":"1000:1000","disks":home()}), json!([]));
+        assert!(matches!(
+            plain.validate_launch(&launch),
+            Err(Error::Unsupported)
+        ));
+        driver(&dir).validate_launch(&launch).unwrap();
+    }
+
+    #[test]
+    fn isolation_and_disks_reach_docker() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(&dir);
+        let launch = request(
+            json!({"isolation":isolation(),"log":log(),"user":"1000:1000","disks":home(),
+                "network":"isolated","port":0,"container_port":8080}),
+            app(),
+        );
+        let (mut record, options) = record(&driver, &launch);
+        record.port = Some(40000);
+        let args = DockerDriver::create_args("slot", &record, &launch, &options);
+        let end = args.iter().position(|a| a == "--").unwrap();
+        for expected in [
+            "--cap-drop=ALL",
+            "--cap-add=CAP_NET_BIND_SERVICE",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=256",
+            "--log-driver=json-file",
+            "--log-opt=max-size=1048576",
+            "--log-opt=max-file=2",
+            "--read-only",
+            "--tmpfs=/tmp:size=16777216,mode=1777,nosuid,nodev",
+            "--network=trusted-shim",
+            &format!(
+                "--mount=type=bind,source={},target=/home/agent",
+                record.disks[0].source().display()
+            ),
+        ] {
+            let at = args.iter().position(|a| a == expected);
+            assert!(at.is_some_and(|at| at < end), "{expected}");
+        }
+        // The shim's own network publishes the port on host loopback.
+        let publish = args.iter().position(|a| a == "--publish").unwrap();
+        assert_eq!(args[publish + 1], "127.0.0.1:40000:8080");
+        // A disk is the allocation's, whatever the generation.
+        let mut next = launch.clone();
+        next.execution.generation = 2;
+        next.execution.lease_id = "two".into();
+        assert_eq!(
+            super::isolation_tests::record(&driver, &next).0.disks,
+            record.disks
+        );
+    }
+
+    #[test]
+    fn isolation_and_disks_are_verified() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(&dir);
+        let launch = request(
+            json!({"isolation":isolation(),"log":log(),"user":"1000:1000","disks":home(),"network":"isolated"}),
+            json!([]),
+        );
+        let (record, _) = record(&driver, &launch);
+        let good = container(&record);
+        DockerDriver::status("slot", &record, Some(&good)).unwrap();
+        // Docker names capabilities with or without `CAP_`, and may spell
+        // no-new-privileges with a value.
+        let mut spelled = good.clone();
+        spelled["HostConfig"]["CapAdd"] = json!(["NET_BIND_SERVICE"]);
+        spelled["HostConfig"]["SecurityOpt"] = json!(["no-new-privileges:true"]);
+        DockerDriver::status("slot", &record, Some(&spelled)).unwrap();
+        for (key, changed) in [
+            ("CapDrop", json!([])),
+            ("CapDrop", Value::Null),
+            ("CapAdd", json!(["CAP_NET_BIND_SERVICE", "CAP_SYS_ADMIN"])),
+            ("SecurityOpt", json!([])),
+            ("SecurityOpt", json!(["no-new-privileges:false"])),
+            ("PidsLimit", json!(0)),
+            ("PidsLimit", Value::Null),
+            ("ReadonlyRootfs", json!(false)),
+            ("Tmpfs", json!({})),
+            (
+                "Tmpfs",
+                json!({"/tmp":"size=33554432,mode=1777,nosuid,nodev"}),
+            ),
+            ("LogConfig", json!({"Type":"json-file","Config":{}})),
+            (
+                "LogConfig",
+                json!({"Type":"local","Config":{"max-size":"1048576","max-file":"2"}}),
+            ),
+            ("NetworkMode", json!("bridge")),
+            ("Mounts", json!([])),
+            (
+                "Mounts",
+                json!([{"Type":"bind","Source":record.disks[0].source(),"Target":"/home/agent","ReadOnly":true}]),
+            ),
+            (
+                "Mounts",
+                json!([{"Type":"bind","Source":"/var/tmp/x","Target":"/home/agent"}]),
+            ),
+        ] {
+            let mut tampered = good.clone();
+            tampered["HostConfig"][key] = changed.clone();
+            assert!(
+                matches!(
+                    DockerDriver::status("slot", &record, Some(&tampered)),
+                    Err(Error::Untrusted)
+                ),
+                "{key}: {changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_journal_without_isolation_or_disks_keeps_its_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(&dir);
+        let (plain, _) = record(&driver, &request(json!({}), json!([])));
+        let journal = serde_json::to_value(&plain).unwrap();
+        assert!(["log", "isolation", "disks"]
+            .iter()
+            .all(|k| journal.get(*k).is_none()));
+        let launch = request(
+            json!({"isolation":isolation(),"log":log(),"user":"1000:1000","disks":home()}),
+            json!([]),
+        );
+        let (full, _) = record(&driver, &launch);
+        let bytes = serde_json::to_vec(&full).unwrap();
+        let loaded: Record = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(serde_json::to_vec(&loaded).unwrap(), bytes);
     }
 }

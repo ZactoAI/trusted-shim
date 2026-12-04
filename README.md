@@ -35,6 +35,9 @@ The image workflow publishes `ghcr.io/attestx/trusted-shim:sha-<full-commit>`
 - `trusted-shim-socket`, a small static helper for the native OpenShell
   supervisor image.
 
+`cargo build --bin trusted-shim-disk` builds the root helper for image-file
+disks; see [Disks](#disks).
+
 Fleet's node installer starts the service in its own systemd unit:
 
 ```sh
@@ -53,8 +56,8 @@ connection sends one bounded JSON request and closes its write half:
 ```
 
 The reply has `protocol` and either `result` or `error`. Operations are
-`capabilities`, `launch`, `inspect`, `stop`, `resume`, `delete`, `logs`, `network`,
-`allocate` and `provision`. A request runs to completion even if the caller
+`capabilities`, `launch`, `inspect`, `stop`, `resume`, `delete`, `delete_disks`,
+`logs`, `network`, `allocate` and `provision`. A request runs to completion even if the caller
 disconnects.
 
 Other modes: `--probe-machine` reports the TEE devices it sees (not a successful
@@ -100,12 +103,31 @@ uses only what a node advertises.
 | `runtime-exit-status-v1` | `exit`: how an exited container's process ended, including an OOM kill |
 | `runtime-run-to-completion-v1` | `driver_options.run_to_completion`: a run that ends with its process, such as a batch job |
 | `runtime-logs-v1` | `logs`: a runtime's output from a point in time, in windows of up to 1 MiB |
+| `runtime-isolation-v1` | `driver_options.isolation`, hardening for untrusted code; `driver_options.log`, a rotated log; and `driver_options.network: "isolated"`, the shim's network on which containers cannot reach each other |
+| `runtime-disks-v1` | `driver_options.disks`: image-file disks with a hard size, and `delete_disks`. Only on a node with the disk helper |
 | `openshell-access-v1` | The OpenShell access layer |
 | `tee-startup-v1` | This node has a TEE driver |
 | `runtime-resume-tee-v1` | `resume` for TEE runtimes, behind a fresh admission |
 | `openshell-provisioning-v1`, `openshell-allocation-v1` | A native OpenShell endpoint is configured |
 | `openshell-attachments-v1` | Native GPUs and durable volumes |
 | `openshell-local-services-v1`, `openshell-service-health-v1`, `openshell-tcp-services-v1`, `openshell-ingress-v1` | Native services, their health, TCP services and restricted ingress |
+
+## Disks
+
+A disk is a sparse ext4 image under `/var/lib/trusted-shim/disks`, loop-mounted
+and bound into the container, so its writes stop at its size. The shim runs as
+an ordinary user, so a root helper with three fixed operations owns the images
+and mounts. Install it root-owned, let the shim's user run it through sudo, and
+name it in the daemon's `--options`:
+
+```sh
+install -o root -g root -m 0755 trusted-shim-disk /usr/local/libexec/trusted-shim-disk
+echo 'ubuntu ALL=(root) NOPASSWD: /usr/local/libexec/trusted-shim-disk' > /etc/sudoers.d/trusted-shim-disk
+trusted-shim-runtime --serve ... --options '{"disks":{"helper":"/usr/local/libexec/trusted-shim-disk"}}'
+```
+
+The helper needs util-linux and e2fsprogs. Each disk takes a loop device while
+it is attached.
 
 ## Documentation
 

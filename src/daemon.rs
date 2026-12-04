@@ -39,6 +39,10 @@ pub struct DaemonConfig {
     /// Native enforcement connection, not an enable switch. Without it, only
     /// requests with no user access rules can use the driver directly.
     pub openshell: Option<crate::openshell_daemon::OpenShellConfig>,
+    /// The root helper for image-file disks. Without it, a launch that asks
+    /// for disks is unsupported.
+    #[serde(default)]
+    pub disks: Option<crate::disk::DiskConfig>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -103,6 +107,10 @@ pub enum Command {
         #[serde(default)]
         driver: DriverKind,
     },
+    /// Deletes a cleaned-up allocation's disks; see `DockerDriver::delete_disks`.
+    DeleteDisks {
+        execution: ExecutionIdentity,
+    },
     /// A bounded window of a runtime's output; see `DockerDriver::read_logs`.
     Logs {
         execution: ExecutionIdentity,
@@ -124,7 +132,8 @@ pub fn capabilities() -> Value {
     json!({"protocol": PROTOCOL, "drivers": ["docker"], "access_policy": {"provider":"openshell", "default":"driver_bounds"}, "features": [
         "data-plane-v1", "chisel-network-v1", "runtime-management-v1", "single-use-ingress-v1", "runtime-daemon-v1", "openshell-access-v1", "runtime-resume-v1",
         "runtime-cpu-shares-v1", "runtime-long-stop-v1", "runtime-network-v1", "runtime-named-network-v1",
-        "runtime-exit-status-v1", "runtime-run-to-completion-v1", "runtime-logs-v1"
+        "runtime-exit-status-v1", "runtime-run-to-completion-v1", "runtime-logs-v1",
+        "runtime-isolation-v1"
     ]})
 }
 
@@ -383,6 +392,12 @@ impl Daemon {
                             .push(json!("openshell-ingress-v1"));
                     }
                 }
+                if self.driver.as_ref().is_some_and(DockerDriver::has_disks) {
+                    value["features"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("runtime-disks-v1"));
+                }
                 if self.tee.is_some() {
                     value["features"]
                         .as_array_mut()
@@ -527,6 +542,17 @@ impl Daemon {
                 }
                 Ok(json!({"cleaned": true}))
             }
+            Command::DeleteDisks { execution } => {
+                if self
+                    .lifecycle_driver(&execution, DriverKind::Docker)?
+                    .is_docker()
+                {
+                    self.docker()?.delete_disks(&execution).await?;
+                    Ok(json!({"deleted": true}))
+                } else {
+                    Err(Error::Unsupported)
+                }
+            }
             Command::Logs {
                 execution,
                 driver,
@@ -654,7 +680,17 @@ pub async fn serve_configured(
         .map_err(|_| Error::Unavailable)?;
     lock.try_lock_exclusive().map_err(|_| Error::Ownership)?;
     let driver = if machine.drivers.iter().any(|d| d == "docker") {
-        Some(DockerDriver::new(state, node_id.clone())?)
+        let driver = DockerDriver::new(state, node_id.clone())?;
+        // Like a runtime extension, a disk helper that is not usable takes
+        // only its own launches offline: they are unsupported without it.
+        Some(match config.disks.as_ref().map(crate::disk::Helper::open) {
+            Some(Ok(helper)) => driver.with_disks(helper),
+            Some(Err(error)) => {
+                eprintln!("shim disk helper unavailable: {error}");
+                driver
+            }
+            None => driver,
+        })
     } else {
         // Keep existing allocations recoverable; changing node labels is not a migration.
         if DockerDriver::has_allocations(state)? {
