@@ -237,11 +237,20 @@ impl Daemon {
         let key = network_key(&record.execution)?;
         let bytes = serde_json::to_vec(&record).map_err(|_| Error::InvalidContract)?;
         let mut networks = self.networks.lock().await;
+        let mut replaced = None;
         if let Some(previous) = networks.get(&key) {
             if previous.record != bytes {
-                return Err(Error::Ownership);
-            }
-            if !previous.task.is_finished() {
+                // The operator's upstream helper is the only field that may
+                // change for a connected execution: its record is otherwise
+                // the same, and the new helper takes over the connection.
+                let mut same = serde_json::from_slice::<NetworkRecord>(&previous.record)
+                    .map_err(|_| Error::InvalidContract)?;
+                same.config.tunnel_binary = record.config.tunnel_binary.clone();
+                if serde_json::to_vec(&same).map_err(|_| Error::InvalidContract)? != bytes {
+                    return Err(Error::Ownership);
+                }
+                replaced = Some(key.clone());
+            } else if !previous.task.is_finished() {
                 return Ok(json!({"connected_worker": true}));
             }
         }
@@ -249,6 +258,11 @@ impl Daemon {
         // The worker takes the same lock when it begins; competing legacy
         // connectors cannot silently redirect or duplicate this allocation.
         data_plane::validate_config(&record.config)?;
+        if let Some(task) = replaced.and_then(|key| networks.remove(&key)) {
+            // The running worker holds the fence until it drains.
+            task.stop.cancel();
+            let _ = task.task.await;
+        }
         match record.driver {
             DriverKind::Docker | DriverKind::Tee | DriverKind::TeeSimulation => {
                 if self
