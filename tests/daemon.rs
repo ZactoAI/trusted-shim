@@ -320,6 +320,30 @@ async fn recovered_connection_takes_a_new_tunnel_helper_only() {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     };
+    let (private, public) = (root.path().join("key.pem"), root.path().join("pub.pem"));
+    for args in [
+        vec![
+            "genpkey",
+            "-algorithm",
+            "ED25519",
+            "-out",
+            private.to_str().unwrap(),
+        ],
+        vec![
+            "pkey",
+            "-in",
+            private.to_str().unwrap(),
+            "-pubout",
+            "-out",
+            public.to_str().unwrap(),
+        ],
+    ] {
+        assert!(std::process::Command::new("openssl")
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    }
     let token = root.path().join("node.token");
     std::fs::write(&token, "token").unwrap();
     std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -327,7 +351,7 @@ async fn recovered_connection_takes_a_new_tunnel_helper_only() {
         envelope(
             json!({"operation":"network","execution":execution,"config":{
             "gateway_url":"http://127.0.0.1:9","relay_url":"ws://127.0.0.1:9",
-            "token_file":token,"public_key_file":token,"issuer":issuer,"tunnel_binary":helper}}),
+            "token_file":token,"public_key_file":public,"issuer":issuer,"tunnel_binary":helper}}),
         )
     };
     let (old, new) = (helper("old-helper"), helper("new-helper"));
