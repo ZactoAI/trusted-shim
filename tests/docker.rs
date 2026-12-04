@@ -648,13 +648,12 @@ async fn real_docker_runs_to_completion_and_reports_how_it_ended() {
     driver.delete(&job.execution).await.unwrap();
     assert!(!docker(&["inspect", &name]).status.success());
 
-    // A run past its memory limit reports that the OOM killer ended it. The
-    // main process is the only one, so the killer cannot pick another.
+    // A run past its memory limit reports that the OOM killer ended it.
     let mut oom = request(&format!("job-oom-{id}"));
     oom.command = [
         "sh",
         "-c",
-        "exec awk 'BEGIN { s = \"x\"; while (1) s = s s }'",
+        "a=$(head -c 134217728 /dev/zero | tr '\\0' x); echo ${#a}",
     ]
     .map(String::from)
     .into();
