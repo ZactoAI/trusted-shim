@@ -7734,7 +7734,7 @@ dependencies = [
 [[package]]
 name = "trusted-router-transport"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=d489e4156255075d1c7863040507398055fea270#d489e4156255075d1c7863040507398055fea270"
+source = "git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
 dependencies = [
  "async-trait",
  "axum",
