@@ -683,7 +683,10 @@ pub async fn serve_configured(
         let driver = DockerDriver::new(state, node_id.clone())?;
         // Like a runtime extension, a disk helper that is not usable takes
         // only its own launches offline: they are unsupported without it.
-        Some(match config.disks.as_ref().map(crate::disk::Helper::open) {
+        let helper = |c: &crate::disk::DiskConfig| {
+            crate::disk::Helper::open(c).and_then(|h| h.check().map(|()| h))
+        };
+        Some(match config.disks.as_ref().map(helper) {
             Some(Ok(helper)) => driver.with_disks(helper),
             Some(Err(error)) => {
                 eprintln!("shim disk helper unavailable: {error}");

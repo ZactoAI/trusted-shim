@@ -28,6 +28,18 @@ pub const EXIT_SHRINK: i32 = 3;
 pub const EXIT_USAGE: i32 = 2;
 /// mkfs, e2fsck and resize2fs of a large image can take minutes.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(900);
+/// The system tools the helper runs: e2fsprogs' and util-linux's.
+pub const TOOLS: [&str; 6] = [
+    "mkfs.ext4",
+    "e2fsck",
+    "resize2fs",
+    "losetup",
+    "mount",
+    "umount",
+];
+/// Where it looks for them, in order: the system's own directories, whether or
+/// not the distribution merged `/sbin` and `/bin` into `/usr`.
+const TOOL_DIRS: [&str; 4] = ["/usr/sbin", "/sbin", "/usr/bin", "/bin"];
 
 /// A disk as a launch asks for it, in `driver_options.disks`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -147,6 +159,8 @@ pub enum Op {
     Detach { id: String },
     /// Detaches the disk and deletes its image.
     Delete { id: String },
+    /// Succeeds when the helper runs as root and finds every tool it uses.
+    Check,
 }
 
 impl Op {
@@ -161,6 +175,7 @@ impl Op {
             ],
             Self::Detach { id } => vec!["detach".into(), id.clone()],
             Self::Delete { id } => vec!["delete".into(), id.clone()],
+            Self::Check => vec!["check".into()],
         }
     }
 
@@ -180,9 +195,12 @@ impl Op {
             },
             [op, id] if op == "detach" => Self::Detach { id: id.clone() },
             [op, id] if op == "delete" => Self::Delete { id: id.clone() },
+            [op] if op == "check" => return Ok(Self::Check),
             _ => return Err(Error::InvalidContract),
         };
-        let (Self::Attach { id, .. } | Self::Detach { id } | Self::Delete { id }) = &op;
+        let (Self::Attach { id, .. } | Self::Detach { id } | Self::Delete { id }) = &op else {
+            unreachable!("check returned above");
+        };
         if !valid_id(id)
             || matches!(&op, Self::Attach { bytes, .. } if !(MIN_BYTES..=MAX_BYTES).contains(bytes))
         {
@@ -221,6 +239,29 @@ impl Helper {
         Ok(Self {
             path: config.helper.clone(),
         })
+    }
+
+    /// Runs the helper's `check` through sudo, as every operation runs: it fails
+    /// when sudo does not let the shim's user run it, or a tool is missing.
+    pub fn check(&self) -> Result<()> {
+        let output = std::process::Command::new("/usr/bin/sudo")
+            .arg("-n")
+            .arg("--")
+            .arg(&self.path)
+            .args(Op::Check.args())
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .output()
+            .map_err(|_| Error::Unavailable)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        eprintln!(
+            "shim disk helper check failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+        Err(Error::Unavailable)
     }
 
     pub async fn run(&self, op: &Op) -> Result<()> {
@@ -286,13 +327,22 @@ pub enum Refusal {
 pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
     use fs2::FileExt;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let id = match op {
+        // Read-only: it changes nothing on the machine.
+        Op::Check => {
+            return missing_tools()
+                .is_empty()
+                .then_some(())
+                .ok_or(Refusal::Failed)
+        }
+        Op::Attach { id, .. } | Op::Detach { id } | Op::Delete { id } => id,
+    };
     let failed = |_| Refusal::Failed;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o711)
         .create(root)
         .map_err(failed)?;
-    let (Op::Attach { id, .. } | Op::Detach { id } | Op::Delete { id }) = op;
     let p = paths(root, id);
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -314,6 +364,7 @@ pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
             remove(std::fs::remove_dir(&p.mountpoint))?;
             sync_dir(root)
         }
+        Op::Check => Ok(()), // answered above
     }
 }
 
@@ -497,16 +548,35 @@ fn mounted(mountinfo: &str, mountpoint: &str) -> Option<String> {
     })
 }
 
+/// A tool's path: the first of `TOOL_DIRS` that has it as an executable that
+/// root owns and no one else can change.
+pub fn tool(program: &str) -> Option<PathBuf> {
+    if program.contains('/') {
+        return None;
+    }
+    TOOL_DIRS
+        .iter()
+        .map(|dir| Path::new(dir).join(program))
+        .find(|path| {
+            std::fs::metadata(path).is_ok_and(|m| {
+                m.is_file() && m.uid() == 0 && m.mode() & 0o022 == 0 && m.mode() & 0o111 != 0
+            })
+        })
+}
+
+/// The tools of `TOOLS` this machine lacks.
+pub fn missing_tools() -> Vec<&'static str> {
+    TOOLS.into_iter().filter(|t| tool(t).is_none()).collect()
+}
+
 /// Each tool by its absolute path, with nothing from the caller's environment.
+/// A missing one runs nothing: spawning it fails.
 fn command(program: &str) -> std::process::Command {
-    let path = match program {
-        "mount" | "umount" => "/usr/bin",
-        _ => "/usr/sbin",
-    };
-    let mut command = std::process::Command::new(format!("{path}/{program}"));
+    let path = tool(program).unwrap_or_else(|| Path::new("/nonexistent").join(program));
+    let mut command = std::process::Command::new(path);
     command
         .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin")
+        .env("PATH", TOOL_DIRS.join(":"))
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     command
@@ -546,6 +616,7 @@ mod tests {
             },
             Op::Detach { id: id.clone() },
             Op::Delete { id: id.clone() },
+            Op::Check,
         ] {
             assert_eq!(Op::parse(&op.args()).unwrap(), op);
         }
@@ -563,10 +634,24 @@ mod tests {
             args(&["detach", &upper]),
             args(&["detach", "../etc"]),
             args(&["delete", &id, "extra"]),
+            args(&["check", &id]),
             args(&["format", &id]),
         ] {
             assert!(Op::parse(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_tool_is_found_in_the_system_directories_only() {
+        let sh = tool("sh").expect("every system has sh");
+        assert!(
+            TOOL_DIRS
+                .iter()
+                .any(|dir| sh.parent() == Some(Path::new(dir))),
+            "{sh:?}"
+        );
+        assert_eq!(tool("trusted-shim-no-such-tool"), None);
+        assert_eq!(tool("../sbin/sh"), None, "a name, not a path");
     }
 
     #[test]

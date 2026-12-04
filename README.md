@@ -104,7 +104,7 @@ uses only what a node advertises.
 | `runtime-run-to-completion-v1` | `driver_options.run_to_completion`: a run that ends with its process, such as a batch job |
 | `runtime-logs-v1` | `logs`: a runtime's output from a point in time, in windows of up to 1 MiB |
 | `runtime-isolation-v1` | `driver_options.isolation`, hardening for untrusted code; `driver_options.log`, a rotated log; and `driver_options.network: "isolated"`, the shim's network on which containers cannot reach each other |
-| `runtime-disks-v1` | `driver_options.disks`: image-file disks with a hard size, and `delete_disks`. Only on a node with the disk helper |
+| `runtime-disks-v1` | `driver_options.disks`: image-file disks with a hard size, and `delete_disks`. Only on a node whose disk helper passes its check |
 | `openshell-access-v1` | The OpenShell access layer |
 | `tee-startup-v1` | This node has a TEE driver |
 | `runtime-resume-tee-v1` | `resume` for TEE runtimes, behind a fresh admission |
@@ -116,7 +116,7 @@ uses only what a node advertises.
 
 A disk is a sparse ext4 image under `/var/lib/trusted-shim/disks`, loop-mounted
 and bound into the container, so its writes stop at its size. The shim runs as
-an ordinary user, so a root helper with three fixed operations owns the images
+an ordinary user, so a root helper with a few fixed operations owns the images
 and mounts. Install it root-owned, let the shim's user run it through sudo, and
 name it in the daemon's `--options`:
 
@@ -126,8 +126,13 @@ echo 'ubuntu ALL=(root) NOPASSWD: /usr/local/libexec/trusted-shim-disk' > /etc/s
 trusted-shim-runtime --serve ... --options '{"disks":{"helper":"/usr/local/libexec/trusted-shim-disk"}}'
 ```
 
-The helper needs util-linux and e2fsprogs. Each disk takes a loop device while
-it is attached.
+The helper needs util-linux 2.29 and e2fsprogs 1.43 or later. It runs
+`mkfs.ext4`, `e2fsck`, `resize2fs`, `losetup`, `mount` and `umount` from the
+first of `/usr/sbin`, `/sbin`, `/usr/bin` and `/bin` that has each one, root's
+and writable by no one else. The daemon runs `sudo -n trusted-shim-disk check`
+when it starts: unless that finds every tool, the node offers no
+`runtime-disks-v1`, and the daemon's log names what is missing. Each disk takes
+a loop device while it is attached.
 
 ## Documentation
 

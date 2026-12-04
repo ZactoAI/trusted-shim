@@ -12,6 +12,16 @@ fn main() -> ExitCode {
     if unsafe { libc::geteuid() } != 0 {
         return ExitCode::from(disk::EXIT_USAGE as u8);
     }
+    if op == Op::Check {
+        let missing = disk::missing_tools();
+        if !missing.is_empty() {
+            eprintln!(
+                "trusted-shim-disk: no {} in /usr/sbin, /sbin, /usr/bin or /bin",
+                missing.join(", ")
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     match disk::execute(std::path::Path::new(disk::ROOT), &op) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Refusal::Shrink) => ExitCode::from(disk::EXIT_SHRINK as u8),
