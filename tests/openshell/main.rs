@@ -2107,3 +2107,126 @@ async fn unmodified_native_driver_admits_shim_provisioned_workload_volumes() {
         Err(trusted_shim::Error::Untrusted)
     ));
 }
+
+/// The driver's own `driver_config` the gateway prepares from `r`, out of its
+/// driver-keyed envelope; none when the launch is refused.
+fn inner_config(r: &LaunchRequest, policy: &SandboxPolicy) -> Option<prost_types::Struct> {
+    let envelope = GatewayLaunch::new(r.clone(), policy.clone())
+        .ok()?
+        .request()
+        .spec?
+        .template?
+        .driver_config?;
+    match envelope.fields.get("docker")?.kind.clone()? {
+        prost_types::value::Kind::StructValue(inner) => Some(inner),
+        _ => None,
+    }
+}
+
+/// A fixture whose launch asks for one image-file disk, run as 1000:1000.
+fn disk_fixture(user: &str, group: &str) -> (LaunchRequest, DriverSandbox, String) {
+    let (mut r, mut s, _) = fixture();
+    r.disks = vec![serde_json::from_value(
+        serde_json::json!({"name":"home","target":"/home/agent","bytes":1u64 << 30}),
+    )
+    .unwrap()];
+    let policy = SandboxPolicy {
+        process: Some(openshell_core::proto::sandbox::v1::ProcessPolicy {
+            run_as_user: user.into(),
+            run_as_group: group.into(),
+        }),
+        ..Default::default()
+    };
+    let hash = deterministic_policy_hash(&policy);
+    r.access_policy_sha256 = Some(hash.clone());
+    let spec = s.spec.as_mut().unwrap();
+    spec.workload_identity = Some(WorkloadIdentityRequest {
+        user: user.into(),
+        group: group.into(),
+    });
+    // What the gateway prepares from the launch: the disk as a bind.
+    spec.template.as_mut().unwrap().driver_config = inner_config(&r, &policy);
+    spec.policy = Some(policy);
+    (r, s, hash)
+}
+
+#[test]
+fn a_policy_bound_disk_is_a_bind_of_its_mounted_directory_owned_by_the_policys_user() {
+    let (r, s, p) = disk_fixture("1000", "1000");
+    assert!(NativeCreate::decode(&s.encode_to_vec(), &r, &p).is_ok());
+    let config = s
+        .spec
+        .as_ref()
+        .unwrap()
+        .template
+        .as_ref()
+        .unwrap()
+        .driver_config
+        .clone()
+        .unwrap();
+    let json = format!("{config:?}");
+    assert!(
+        json.contains("bind")
+            && json.contains("/var/lib/trusted-shim/disks/")
+            && json.contains("/home/agent")
+    );
+    // Another allocation's disk is another directory, and a bind the launch doesn't
+    // ask for is refused.
+    let (mut other, _, _) = disk_fixture("1000", "1000");
+    other.execution.allocation_id = "agent-1".into();
+    let theirs = inner_config(&other, s.spec.as_ref().unwrap().policy.as_ref().unwrap());
+    assert!(theirs.is_some());
+    let mut swapped = s.clone();
+    swapped
+        .spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .driver_config = theirs;
+    assert!(NativeCreate::decode(&swapped.encode_to_vec(), &r, &p).is_err());
+    let mut none = s.clone();
+    none.spec
+        .as_mut()
+        .unwrap()
+        .template
+        .as_mut()
+        .unwrap()
+        .driver_config = None;
+    assert!(NativeCreate::decode(&none.encode_to_vec(), &r, &p).is_err());
+    // A disk needs a numeric owner that is not root; a plain launch names its
+    // disks in driver_options instead.
+    for (user, group) in [("0", "1000"), ("1000", "0"), ("agent", "agent"), ("", "")] {
+        let (r, s, p) = disk_fixture(user, group);
+        assert!(
+            matches!(
+                NativeCreate::decode(&s.encode_to_vec(), &r, &p),
+                Err(trusted_shim::Error::Unsupported)
+            ),
+            "{user}:{group}"
+        );
+    }
+    let mut plain = r.clone();
+    plain.access_policy_sha256 = None;
+    assert!(matches!(
+        trusted_shim::access::driver_bounds(&plain),
+        Err(trusted_shim::Error::Unsupported)
+    ));
+}
+
+#[tokio::test]
+async fn a_node_without_a_disk_helper_refuses_a_policy_bound_disk_before_consuming() {
+    let h = Harness::new().await;
+    let (r, s, p) = disk_fixture("1000", "1000");
+    let prepared = NativeCreate::decode(&s.encode_to_vec(), &r, &p).unwrap();
+    let (a, g) = authorization(&r, &prepared, "one");
+    assert!(matches!(
+        h.driver()
+            .launch(&r, prepared, &a, &g, h.ledger.as_ref())
+            .await,
+        Err(trusted_shim::Error::Unsupported)
+    ));
+    assert_eq!(h.service.created.load(Ordering::SeqCst), 0);
+    assert!(h.ledger.consumed.lock().unwrap().is_empty());
+}

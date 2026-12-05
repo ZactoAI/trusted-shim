@@ -44,7 +44,7 @@ pub fn requires_native(request: &LaunchRequest) -> bool {
 
 pub fn driver_bounds(request: &LaunchRequest) -> Result<()> {
     validate(request)?;
-    if requires_native(request) {
+    if requires_native(request) || !request.disks.is_empty() {
         return Err(Error::Unsupported);
     }
     Ok(())

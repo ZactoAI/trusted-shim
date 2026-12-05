@@ -117,8 +117,13 @@ impl Attached {
     /// filesystem, so it does not exist unless the disk is mounted and a
     /// container can never write to the host's disk in its place.
     pub fn source(&self) -> PathBuf {
-        paths(Path::new(ROOT), &self.id).data
+        source(&self.id)
     }
+}
+
+/// The host directory a container binds for disk `id`; see `Attached::source`.
+pub(crate) fn source(id: &str) -> PathBuf {
+    paths(Path::new(ROOT), id).data
 }
 
 /// The numeric owner of a disk's data directory, from the launch's `user`.

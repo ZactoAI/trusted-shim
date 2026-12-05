@@ -82,6 +82,21 @@ fn private_socket(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The owner of a policy-bound launch's disks: its policy's numeric, non-root
+/// `run_as_user` and `run_as_group`, which the native driver runs it as.
+pub(crate) fn disk_owner(
+    policy: &openshell_core::proto::sandbox::v1::SandboxPolicy,
+) -> Result<crate::disk::Owner> {
+    let process = policy.process.as_ref().ok_or(Error::Unsupported)?;
+    let owner =
+        crate::disk::Owner::parse(&format!("{}:{}", process.run_as_user, process.run_as_group))
+            .map_err(|_| Error::Unsupported)?;
+    if owner.uid == 0 || owner.gid == 0 {
+        return Err(Error::Unsupported);
+    }
+    Ok(owner)
+}
+
 impl NativeCreate {
     /// Commitment to the exact private protobuf bytes, safe for durable journals.
     pub fn native_sha256(&self) -> &str {
@@ -213,6 +228,9 @@ impl NativeCreate {
             })
         {
             return Err(Error::Untrusted);
+        }
+        if !request.disks.is_empty() {
+            disk_owner(policy)?;
         }
         // GPUs and storage must be exactly Fleet's grant: the CDI devices Ray
         // assigned with a matching count (never a driver-chosen default) and
