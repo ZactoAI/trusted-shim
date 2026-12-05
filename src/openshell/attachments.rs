@@ -30,6 +30,13 @@ pub(crate) fn validate(request: &LaunchRequest) -> Result<()> {
     let mut targets = std::collections::BTreeSet::new();
     if request.gpus.len() > MAX_ATTACHMENTS
         || request.mounts.len() > MAX_ATTACHMENTS
+        || request.disks.len() > MAX_ATTACHMENTS
+        || request.disks.iter().any(|d| {
+            d.validate().is_err()
+                || !valid_target(&d.target)
+                || !targets.insert(&d.target)
+                || request.disks.iter().filter(|o| o.name == d.name).count() > 1
+        })
         || request.gpus.iter().any(|id| {
             id.is_empty()
                 || id.len() > 64
@@ -83,6 +90,30 @@ pub fn volume_name(request: &LaunchRequest, mount: &DurableMount) -> Result<Stri
     Ok(format!("fleet-{}", &digest[..40]))
 }
 
+/// A policy-bound launch's image-file disks, as the native driver binds them: each
+/// disk's mount directory, which does not exist unless the shim's helper mounted it,
+/// so a container can never write to the host's own disk in its place.
+pub(crate) fn disks(
+    request: &LaunchRequest,
+    owner: crate::disk::Owner,
+) -> Result<Vec<crate::disk::Attached>> {
+    if request.disks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let slot = crate::openshell_lifecycle::slot(&request.execution)?;
+    Ok(request
+        .disks
+        .iter()
+        .map(|d| crate::disk::Attached {
+            id: crate::disk::id(&slot, &d.name),
+            target: d.target.clone(),
+            bytes: d.bytes,
+            owner,
+            bytes_per_inode: d.bytes_per_inode,
+        })
+        .collect())
+}
+
 /// The selected driver's inner `driver_config`, exactly as upstream forwards it.
 pub(crate) fn driver_config(request: &LaunchRequest) -> Result<Option<Struct>> {
     let mut fields = BTreeMap::new();
@@ -99,7 +130,7 @@ pub(crate) fn driver_config(request: &LaunchRequest) -> Result<Option<Struct>> {
             },
         );
     }
-    if !request.mounts.is_empty() {
+    if !request.mounts.is_empty() || !request.disks.is_empty() {
         let mut mounts = Vec::new();
         for mount in &request.mounts {
             mounts.push(Value {
@@ -112,6 +143,30 @@ pub(crate) fn driver_config(request: &LaunchRequest) -> Result<Option<Struct>> {
                             "read_only".to_owned(),
                             Value {
                                 kind: Some(Kind::BoolValue(mount.read_only)),
+                            },
+                        ),
+                    ]),
+                })),
+            });
+        }
+        let slot = (!request.disks.is_empty())
+            .then(|| crate::openshell_lifecycle::slot(&request.execution))
+            .transpose()?;
+        for disk in &request.disks {
+            let id = crate::disk::id(slot.as_deref().unwrap_or_default(), &disk.name);
+            mounts.push(Value {
+                kind: Some(Kind::StructValue(Struct {
+                    fields: BTreeMap::from([
+                        ("type".to_owned(), string("bind")),
+                        (
+                            "source".to_owned(),
+                            string(crate::disk::source(&id).to_string_lossy()),
+                        ),
+                        ("target".to_owned(), string(disk.target.clone())),
+                        (
+                            "read_only".to_owned(),
+                            Value {
+                                kind: Some(Kind::BoolValue(false)),
                             },
                         ),
                     ]),

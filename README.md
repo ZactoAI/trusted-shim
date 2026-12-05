@@ -111,6 +111,8 @@ uses only what a node advertises.
 | `runtime-resume-tee-v1` | `resume` for TEE runtimes, behind a fresh admission |
 | `openshell-provisioning-v1`, `openshell-allocation-v1` | A native OpenShell endpoint is configured |
 | `openshell-attachments-v1` | Native GPUs and durable volumes |
+| `openshell-disks-v1` | A policy-bound launch's top-level `disks`, bound into its native sandbox. Offered with `openshell-attachments-v1` on a node whose disk helper passes its check |
+| `runtime-disks-tee-v1` | `driver_options.disks` on the TEE driver, attached inside the confidential VM |
 | `openshell-local-services-v1`, `openshell-service-health-v1`, `openshell-tcp-services-v1`, `openshell-ingress-v1` | Native services, their health, TCP services and restricted ingress |
 
 ## Disks
@@ -134,6 +136,17 @@ and writable by no one else. The daemon runs `sudo -n trusted-shim-disk check`
 when it starts: unless that finds every tool, the node offers no
 `runtime-disks-v1`, and the daemon's log names what is missing. Each disk takes
 a loop device while it is attached.
+
+A policy-bound launch, which the native OpenShell driver creates, names its
+disks in the request's top-level `disks` rather than in `driver_options`. Its
+policy's `process.run_as_user` and `run_as_group` must be numeric and not root:
+they own the disk, and the native driver runs the sandbox as them. The shim
+mounts each disk before the native create and passes its mount directory as a
+bind in the sandbox's `driver_config`, which the shim checks exactly as it
+checks the launch's volumes, so no other bind is admitted. The native driver
+takes binds only with `enable_bind_mounts = true` in its
+`[openshell.drivers.docker]` configuration; without it the create is refused.
+Deleting the allocation detaches its disks, and `delete_disks` deletes them.
 
 ## Documentation
 

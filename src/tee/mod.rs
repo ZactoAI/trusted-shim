@@ -725,6 +725,12 @@ impl TeeDriver {
     pub fn driver(&self) -> &'static str {
         self.gate.driver()
     }
+    /// Launches may ask for image-file disks, which `helper` attaches inside the
+    /// confidential VM, as the Docker driver attaches them on a plain node.
+    pub fn with_disks(mut self, helper: crate::disk::Helper) -> Self {
+        self.backend = self.backend.with_disks(helper);
+        self
+    }
     pub fn gate(&self) -> &AttestationGate {
         &self.gate
     }

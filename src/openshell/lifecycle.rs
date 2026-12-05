@@ -112,6 +112,30 @@ struct Record {
     services: Option<crate::openshell_services::AdmittedServices>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mandates: Option<trusted_rail_execution::LaunchBinding>,
+    /// Its image-file disks, bound into the sandbox; they outlive its generations.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    disks: Vec<crate::disk::Attached>,
+}
+
+/// An allocation's native slot: the same for each of its generations on its node.
+pub(crate) fn slot(e: &ExecutionIdentity) -> Result<String> {
+    if e.generation == 0
+        || [
+            &e.namespace,
+            &e.workload,
+            &e.allocation_id,
+            &e.lease_id,
+            &e.node_id,
+        ]
+        .iter()
+        .any(|v| v.is_empty() || v.len() > 256 || v.contains('\0'))
+    {
+        return Err(Error::InvalidContract);
+    }
+    hash(
+        "trusted-shim.openshell.slot.v1",
+        &(&e.namespace, &e.workload, &e.allocation_id, &e.node_id),
+    )
 }
 
 /// The directory is node-private and durable across upgrades. Tombstones and
@@ -122,6 +146,8 @@ pub struct ManagedNativeDriver {
     node_id: String,
     connection: Arc<Mutex<Connection>>,
     native: NativeDriver,
+    /// The root helper for image-file disks, where the node has one.
+    disks: Option<crate::disk::Helper>,
 }
 
 impl ManagedNativeDriver {
@@ -163,7 +189,34 @@ impl ManagedNativeDriver {
             node_id,
             connection: Arc::new(Mutex::new(connection)),
             native,
+            disks: None,
         })
+    }
+
+    /// Launches may ask for image-file disks, which `helper` attaches.
+    pub fn with_disks(mut self, helper: crate::disk::Helper) -> Self {
+        self.disks = Some(helper);
+        self
+    }
+
+    pub fn has_disks(&self) -> bool {
+        self.disks.is_some()
+    }
+
+    /// Runs the disk helper's `op` for each of `disks`.
+    async fn each_disk(
+        &self,
+        disks: &[crate::disk::Attached],
+        op: impl Fn(&crate::disk::Attached) -> crate::disk::Op,
+    ) -> Result<()> {
+        if disks.is_empty() {
+            return Ok(());
+        }
+        let helper = self.disks.as_ref().ok_or(Error::Unsupported)?;
+        for disk in disks {
+            helper.run(&op(disk)).await?;
+        }
+        Ok(())
     }
 
     fn private_file(path: PathBuf) -> Result<File> {
@@ -190,23 +243,7 @@ impl ManagedNativeDriver {
         if e.node_id != self.node_id {
             return Err(Error::Ownership);
         }
-        if e.generation == 0
-            || [
-                &e.namespace,
-                &e.workload,
-                &e.allocation_id,
-                &e.lease_id,
-                &e.node_id,
-            ]
-            .iter()
-            .any(|v| v.is_empty() || v.len() > 256 || v.contains('\0'))
-        {
-            return Err(Error::InvalidContract);
-        }
-        hash(
-            "trusted-shim.openshell.slot.v1",
-            &(&e.namespace, &e.workload, &e.allocation_id, &e.node_id),
-        )
+        slot(e)
     }
     async fn lock(&self, slot: &str) -> Result<File> {
         let path = self.state.join(format!("openshell-{slot}.lock"));
@@ -383,6 +420,21 @@ impl ManagedNativeDriver {
         } else {
             None
         };
+        let disks = match &prepared
+            .sandbox
+            .spec
+            .as_ref()
+            .and_then(|s| s.policy.as_ref())
+        {
+            _ if request.disks.is_empty() => Vec::new(),
+            Some(policy) => {
+                if self.disks.is_none() {
+                    return Err(Error::Unsupported);
+                }
+                super::attachments::disks(request, super::disk_owner(policy)?)?
+            }
+            None => return Err(Error::InvalidContract),
+        };
         let mut record = Record {
             execution: request.execution.clone(),
             launch_sha256: prepared.launch_sha256.clone(),
@@ -395,10 +447,18 @@ impl ManagedNativeDriver {
             instance_id: None,
             services,
             mandates: super::mandates::binding(request)?,
+            disks,
         };
         // Idempotent and never consumes authority; upstream admission inspects
-        // these volumes, so they must exist before native validation.
+        // these volumes and binds, so they must exist before native validation.
         self.native.ensure_volumes(request).await?;
+        self.each_disk(&record.disks, |d| crate::disk::Op::Attach {
+            id: d.id.clone(),
+            bytes: d.bytes,
+            owner: d.owner,
+            bytes_per_inode: d.bytes_per_inode,
+        })
+        .await?;
         let dispatch = self.native.prepare_dispatch(prepared).await?;
         self.save(&slot, &record, true)?;
         ledger
@@ -587,6 +647,7 @@ impl ManagedNativeDriver {
             mandates: None,
             instance_id: None,
             services: None,
+            disks: Vec::new(),
         };
         self.save(&slot, &record, false)?;
         Ok(Self::status(&record, None))
@@ -611,8 +672,33 @@ impl ManagedNativeDriver {
                 .delete(&record.sandbox_id, &record.sandbox_name)
                 .await?;
         }
+        // The data stays for a later generation; see `delete_disks`.
+        self.each_disk(&record.disks, |d| crate::disk::Op::Detach {
+            id: d.id.clone(),
+        })
+        .await?;
         record.phase = ProvisioningPhase::Deleted;
         self.save(&slot, &record, false)
+    }
+
+    /// Deletes the disks of a deleted allocation, which keeps them for a later
+    /// generation until then. Only its last generation's deleted record qualifies.
+    pub async fn delete_disks(&self, execution: &ExecutionIdentity) -> Result<()> {
+        let slot = self.slot(execution)?;
+        let _lock = self.lock(&slot).await?;
+        let mut record = self.owned(&slot, execution)?;
+        if record.phase != ProvisioningPhase::Deleted {
+            return Err(Error::Ownership);
+        }
+        self.each_disk(&record.disks, |d| crate::disk::Op::Delete {
+            id: d.id.clone(),
+        })
+        .await?;
+        if !record.disks.is_empty() {
+            record.disks.clear();
+            self.save(&slot, &record, false)?;
+        }
+        Ok(())
     }
 
     pub async fn stop(&self, execution: &ExecutionIdentity) -> Result<()> {

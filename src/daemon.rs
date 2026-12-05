@@ -107,7 +107,8 @@ pub enum Command {
         #[serde(default)]
         driver: DriverKind,
     },
-    /// Deletes a cleaned-up allocation's disks; see `DockerDriver::delete_disks`.
+    /// Deletes a cleaned-up allocation's disks; see `DockerDriver::delete_disks`
+    /// and `ManagedNativeDriver::delete_disks`.
     DeleteDisks {
         execution: ExecutionIdentity,
     },
@@ -411,6 +412,24 @@ impl Daemon {
                     features.push(json!("runtime-disks-v1"));
                     features.push(json!("runtime-disk-inode-ratio-v1"));
                 }
+                if self.tee.as_ref().is_some_and(|t| t.backend().has_disks()) {
+                    value["features"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("runtime-disks-tee-v1"));
+                }
+                // Disks of a policy-bound launch go through the native driver's
+                // binds, which its operator must enable (`enable_bind_mounts`).
+                if self
+                    .openshell
+                    .as_ref()
+                    .is_some_and(|n| n.attachments && n.driver.has_disks())
+                {
+                    value["features"]
+                        .as_array_mut()
+                        .unwrap()
+                        .push(json!("openshell-disks-v1"));
+                }
                 if self.tee.is_some() {
                     value["features"]
                         .as_array_mut()
@@ -556,15 +575,28 @@ impl Daemon {
                 Ok(json!({"cleaned": true}))
             }
             Command::DeleteDisks { execution } => {
-                if self
-                    .lifecycle_driver(&execution, DriverKind::Docker)?
-                    .is_docker()
-                {
-                    self.docker()?.delete_disks(&execution).await?;
-                    Ok(json!({"deleted": true}))
-                } else {
-                    Err(Error::Unsupported)
+                // Each driver keeps its own allocations' disks: the native one
+                // when it claims the allocation, else the TEE's or Docker's.
+                let tee = self
+                    .tee
+                    .as_ref()
+                    .map(|t| t.backend())
+                    .filter(|b| b.claims(&execution).unwrap_or(false));
+                match self.lifecycle_driver(&execution, DriverKind::Docker)? {
+                    DriverKind::LegacyOpenShell => {
+                        self.openshell
+                            .as_ref()
+                            .ok_or(Error::Unsupported)?
+                            .driver
+                            .delete_disks(&execution)
+                            .await?
+                    }
+                    _ => match tee {
+                        Some(backend) => backend.delete_disks(&execution).await?,
+                        None => self.docker()?.delete_disks(&execution).await?,
+                    },
                 }
+                Ok(json!({"deleted": true}))
             }
             Command::Logs {
                 execution,
@@ -692,19 +724,24 @@ pub async fn serve_configured(
         .open(state.join("daemon.lock"))
         .map_err(|_| Error::Unavailable)?;
     lock.try_lock_exclusive().map_err(|_| Error::Ownership)?;
+    // Like a runtime extension, a disk helper that is not usable takes
+    // only its own launches offline: they are unsupported without it.
+    let disks = match config
+        .disks
+        .as_ref()
+        .map(|c| crate::disk::Helper::open(c).and_then(|h| h.check().map(|()| h)))
+    {
+        Some(Ok(helper)) => Some(helper),
+        Some(Err(error)) => {
+            eprintln!("shim disk helper unavailable: {error}");
+            None
+        }
+        None => None,
+    };
     let driver = if machine.drivers.iter().any(|d| d == "docker") {
         let driver = DockerDriver::new(state, node_id.clone())?;
-        // Like a runtime extension, a disk helper that is not usable takes
-        // only its own launches offline: they are unsupported without it.
-        let helper = |c: &crate::disk::DiskConfig| {
-            crate::disk::Helper::open(c).and_then(|h| h.check().map(|()| h))
-        };
-        Some(match config.disks.as_ref().map(helper) {
-            Some(Ok(helper)) => driver.with_disks(helper),
-            Some(Err(error)) => {
-                eprintln!("shim disk helper unavailable: {error}");
-                driver
-            }
+        Some(match disks.clone() {
+            Some(helper) => driver.with_disks(helper),
             None => driver,
         })
     } else {
@@ -716,7 +753,13 @@ pub async fn serve_configured(
     };
     #[cfg(feature = "ziren")]
     let tee = match config.machine.tee.clone() {
-        Some(c) => Some(crate::tee::TeeDriver::connect(state, node_id.clone(), c).await?),
+        Some(c) => {
+            let tee = crate::tee::TeeDriver::connect(state, node_id.clone(), c).await?;
+            Some(match disks.clone() {
+                Some(helper) => tee.with_disks(helper),
+                None => tee,
+            })
+        }
         None => None,
     };
     #[cfg(not(feature = "ziren"))]
@@ -738,6 +781,9 @@ pub async fn serve_configured(
         .openshell
         .map(|c| crate::openshell_daemon::OpenShellRuntime::open(state, node_id.clone(), c))
         .transpose()?;
+    if let (Some(native), Some(helper)) = (&mut openshell, disks) {
+        native.driver = native.driver.clone().with_disks(helper);
+    }
     if let Some(native) = &mut openshell {
         for (name, value) in std::mem::take(&mut native.extension_configs) {
             let result = if name == crate::openshell::mandates::EXTENSION {
