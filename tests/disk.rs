@@ -87,6 +87,11 @@ fn a_disk_is_created_capped_grown_kept_and_deleted() {
     execute(&root, &Op::Delete { id: id.clone() }).unwrap();
     execute(&root, &Op::Delete { id: id.clone() }).unwrap();
     assert!(!mounted(&mountpoint) && !image.exists() && !mountpoint.exists());
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        0,
+        "a delete leaves nothing of the disk"
+    );
 
     // Created with a file slot per 16 KiB, it has a quarter as many.
     let sparse = Op::Attach {

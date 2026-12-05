@@ -376,14 +376,21 @@ pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
         .create(root)
         .map_err(failed)?;
     let p = paths(root, id);
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .mode(0o600)
-        .open(&p.lock)
-        .map_err(failed)?;
-    lock.lock_exclusive().map_err(failed)?;
+    // A delete removes the lock file while holding it, so a lock taken on a
+    // file that is no longer at its path guards nothing: take it again.
+    let _lock = loop {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&p.lock)
+            .map_err(failed)?;
+        lock.lock_exclusive().map_err(failed)?;
+        if same_file(&lock, &p.lock).map_err(failed)? {
+            break lock;
+        }
+    };
     match op {
         Op::Attach {
             bytes,
@@ -404,9 +411,21 @@ pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
             }
             remove(std::fs::remove_dir_all(&p.seed))?;
             remove(std::fs::remove_dir(&p.mountpoint))?;
+            remove(std::fs::remove_file(&p.lock))?;
             sync_dir(root)
         }
         Op::Check => Ok(()), // answered above
+    }
+}
+
+/// Whether `path` still names the open `file`.
+fn same_file(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let open = file.metadata()?;
+    match std::fs::symlink_metadata(path) {
+        Ok(named) => Ok(named.dev() == open.dev() && named.ino() == open.ino()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -649,6 +668,23 @@ fn run(program: &str, args: &[&str]) -> std::result::Result<String, Refusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_delete_leaves_nothing_of_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("disks");
+        let id = "d".repeat(64);
+        execute(&root, &Op::Delete { id: id.clone() }).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        // A lock file another holder replaced is taken again, not trusted.
+        let lock = root.join(format!("{id}.lock"));
+        let held = std::fs::File::create(&lock).unwrap();
+        assert!(same_file(&held, &lock).unwrap());
+        std::fs::remove_file(&lock).unwrap();
+        assert!(!same_file(&held, &lock).unwrap());
+        std::fs::File::create(&lock).unwrap();
+        assert!(!same_file(&held, &lock).unwrap());
+    }
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
