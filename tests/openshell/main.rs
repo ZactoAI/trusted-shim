@@ -2144,14 +2144,14 @@ fn disk_fixture(user: &str, group: &str) -> (LaunchRequest, DriverSandbox, Strin
         user: user.into(),
         group: group.into(),
     });
-    // What the gateway prepares from the launch: the disk as a bind.
+    // What the gateway prepares from the launch: the disk as a volume.
     spec.template.as_mut().unwrap().driver_config = inner_config(&r, &policy);
     spec.policy = Some(policy);
     (r, s, hash)
 }
 
 #[test]
-fn a_policy_bound_disk_is_a_bind_of_its_mounted_directory_owned_by_the_policys_user() {
+fn a_policy_bound_disk_is_a_volume_of_its_mounted_directory_owned_by_the_policys_user() {
     let (r, s, p) = disk_fixture("1000", "1000");
     assert!(NativeCreate::decode(&s.encode_to_vec(), &r, &p).is_ok());
     let config = s
@@ -2166,11 +2166,12 @@ fn a_policy_bound_disk_is_a_bind_of_its_mounted_directory_owned_by_the_policys_u
         .unwrap();
     let json = format!("{config:?}");
     assert!(
-        json.contains("bind")
-            && json.contains("/var/lib/trusted-shim/disks/")
+        json.contains("volume")
+            && !json.contains("bind")
+            && json.contains("fleet-disk-")
             && json.contains("/home/agent")
     );
-    // Another allocation's disk is another directory, and a bind the launch doesn't
+    // Another allocation's disk is another volume, and a volume the launch doesn't
     // ask for is refused.
     let (mut other, _, _) = disk_fixture("1000", "1000");
     other.execution.allocation_id = "agent-1".into();

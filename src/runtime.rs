@@ -64,7 +64,8 @@ pub struct LaunchRequest {
     /// derives each volume from the execution's namespace/workload and `name`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<DurableMount>,
-    /// Image-file disks of a policy-bound launch, which the native driver binds:
+    /// Image-file disks of a policy-bound launch, which the native driver mounts as
+    /// labelled volumes backed by them:
     /// owned by its policy's numeric `run_as_user` and `run_as_group`. A launch
     /// on the shim's own drivers names its disks in `driver_options.disks`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

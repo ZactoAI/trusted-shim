@@ -141,12 +141,14 @@ A policy-bound launch, which the native OpenShell driver creates, names its
 disks in the request's top-level `disks` rather than in `driver_options`. Its
 policy's `process.run_as_user` and `run_as_group` must be numeric and not root:
 they own the disk, and the native driver runs the sandbox as them. The shim
-mounts each disk before the native create and passes its mount directory as a
-bind in the sandbox's `driver_config`, which the shim checks exactly as it
-checks the launch's volumes, so no other bind is admitted. The native driver
-takes binds only with `enable_bind_mounts = true` in its
-`[openshell.drivers.docker]` configuration; without it the create is refused.
-Deleting the allocation detaches its disks, and `delete_disks` deletes them.
+mounts each disk before the native create and gives it to the native driver as
+a local volume backed by the disk's mount directory (`fleet-disk-<disk id>`),
+with the labels the node's resource admission requires, so the driver admits it
+as it admits the launch's durable volumes and needs no host binds. The shim
+checks the sandbox's `driver_config` exactly as it checks the launch's volumes,
+and uses an existing volume of that name only if its labels and device are the
+disk's. Deleting the allocation detaches its disks; `delete_disks` deletes each
+disk's volume, then the disk.
 
 ## Documentation
 

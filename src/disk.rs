@@ -126,6 +126,16 @@ pub(crate) fn source(id: &str) -> PathBuf {
     paths(Path::new(ROOT), id).data
 }
 
+/// Whether the helper has disk `id` mounted now.
+pub(crate) fn is_mounted(id: &str) -> bool {
+    let p = paths(Path::new(ROOT), id);
+    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|info| {
+        p.mountpoint
+            .to_str()
+            .is_some_and(|m| mounted(&info, m).is_some())
+    })
+}
+
 /// The numeric owner of a disk's data directory, from the launch's `user`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

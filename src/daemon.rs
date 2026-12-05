@@ -418,8 +418,8 @@ impl Daemon {
                         .unwrap()
                         .push(json!("runtime-disks-tee-v1"));
                 }
-                // Disks of a policy-bound launch go through the native driver's
-                // binds, which its operator must enable (`enable_bind_mounts`).
+                // Disks of a policy-bound launch go to the native driver as
+                // labelled volumes, so its node must accept driver_config.
                 if self
                     .openshell
                     .as_ref()

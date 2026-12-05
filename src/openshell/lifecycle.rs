@@ -450,7 +450,8 @@ impl ManagedNativeDriver {
             disks,
         };
         // Idempotent and never consumes authority; upstream admission inspects
-        // these volumes and binds, so they must exist before native validation.
+        // these volumes, so they must exist before native validation. A disk's
+        // volume is backed by its mount, so it comes after the helper mounts it.
         self.native.ensure_volumes(request).await?;
         self.each_disk(&record.disks, |d| crate::disk::Op::Attach {
             id: d.id.clone(),
@@ -459,6 +460,9 @@ impl ManagedNativeDriver {
             bytes_per_inode: d.bytes_per_inode,
         })
         .await?;
+        self.native
+            .ensure_disk_volumes(request, &record.disks)
+            .await?;
         let dispatch = self.native.prepare_dispatch(prepared).await?;
         self.save(&slot, &record, true)?;
         ledger
@@ -690,6 +694,7 @@ impl ManagedNativeDriver {
         if record.phase != ProvisioningPhase::Deleted {
             return Err(Error::Ownership);
         }
+        super::attachments::remove_disk_volumes(&record.disks).await?;
         self.each_disk(&record.disks, |d| crate::disk::Op::Delete {
             id: d.id.clone(),
         })

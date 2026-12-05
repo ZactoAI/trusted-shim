@@ -338,6 +338,21 @@ impl NativeDriver {
         attachments::ensure_volumes(request, &self.admission_policy).await
     }
 
+    /// Provision the volumes of this launch's mounted disks; see
+    /// `attachments::ensure_disk_volumes`.
+    pub(crate) async fn ensure_disk_volumes(
+        &self,
+        request: &crate::runtime::LaunchRequest,
+        disks: &[crate::disk::Attached],
+    ) -> Result<()> {
+        attachments::ensure_disk_volumes(
+            &request.execution.namespace,
+            disks,
+            &self.admission_policy,
+        )
+        .await
+    }
+
     /// Read-only admission check; never consumes a grant or creates resources.
     pub async fn validate(&self, approved: &NativeCreate) -> Result<()> {
         self.client()
