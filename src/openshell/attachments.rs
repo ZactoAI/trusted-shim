@@ -90,9 +90,15 @@ pub fn volume_name(request: &LaunchRequest, mount: &DurableMount) -> Result<Stri
     Ok(format!("fleet-{}", &digest[..40]))
 }
 
-/// A policy-bound launch's image-file disks, as the native driver binds them: each
-/// disk's mount directory, which does not exist unless the shim's helper mounted it,
-/// so a container can never write to the host's own disk in its place.
+/// A disk's volume, named from its id, so each generation finds the same one.
+pub(crate) fn disk_volume_name(id: &str) -> String {
+    format!("fleet-disk-{id}")
+}
+
+/// A policy-bound launch's image-file disks. The native driver mounts each as a
+/// labelled local volume backed by the disk's mount directory (`ensure_disk_volumes`),
+/// which does not exist unless the shim's helper mounted it, so a container can never
+/// write to the host's own disk in its place.
 pub(crate) fn disks(
     request: &LaunchRequest,
     owner: crate::disk::Owner,
@@ -157,11 +163,8 @@ pub(crate) fn driver_config(request: &LaunchRequest) -> Result<Option<Struct>> {
             mounts.push(Value {
                 kind: Some(Kind::StructValue(Struct {
                     fields: BTreeMap::from([
-                        ("type".to_owned(), string("bind")),
-                        (
-                            "source".to_owned(),
-                            string(crate::disk::source(&id).to_string_lossy()),
-                        ),
+                        ("type".to_owned(), string("volume")),
+                        ("source".to_owned(), string(disk_volume_name(&id))),
                         ("target".to_owned(), string(disk.target.clone())),
                         (
                             "read_only".to_owned(),
@@ -263,21 +266,18 @@ pub(crate) fn supported(admission_policy: &str) -> bool {
     admission(admission_policy).is_ok_and(|a| a.allow_driver_config)
 }
 
-/// Idempotently provision each durable volume with the labels the node's
-/// upstream admission policy requires for this workspace. Existing volumes are
-/// never relabeled or adopted unless upstream admission already accepts them,
-/// and must be plain local volumes, not host binds. Volumes are never removed
-/// here: cleanup of a runtime keeps its data for later generations.
-pub(crate) async fn ensure_volumes(request: &LaunchRequest, admission_policy: &str) -> Result<()> {
-    if request.mounts.is_empty() {
-        return Ok(());
-    }
+/// The node's admission policy, the launch's workspace, and the labels that
+/// policy requires of a volume in it.
+fn labels(
+    namespace: &str,
+    admission_policy: &str,
+) -> Result<(DriverAdmissionConfig, String, BTreeMap<String, String>)> {
     let admission = admission(admission_policy)?;
     if !admission.allow_driver_config {
         return Err(Error::Unsupported);
     }
-    let workspace = crate::openshell_gateway::workspace_name(&request.execution.namespace);
-    let mut labels: BTreeMap<String, String> = admission
+    let workspace = crate::openshell_gateway::workspace_name(namespace);
+    let labels = admission
         .resource_admission
         .required_labels
         .iter()
@@ -290,17 +290,104 @@ pub(crate) async fn ensure_volumes(request: &LaunchRequest, admission_policy: &s
             (k.clone(), value)
         })
         .collect();
+    Ok((admission, workspace, labels))
+}
+
+async fn create(name: &str, labels: &BTreeMap<String, String>, opts: &[String]) -> Result<()> {
+    let mut args = vec!["volume", "create", "--driver", "local"];
+    let pairs: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    for pair in &pairs {
+        args.extend(["--label", pair.as_str()]);
+    }
+    for opt in opts {
+        args.extend(["--opt", opt.as_str()]);
+    }
+    args.push(name);
+    docker(&args).await.map(drop)
+}
+
+/// The local volume's options that back a disk's volume with its mount directory.
+fn disk_options(id: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        ("type".to_owned(), "none".to_owned()),
+        ("o".to_owned(), "bind".to_owned()),
+        (
+            "device".to_owned(),
+            crate::disk::source(id).to_string_lossy().into_owned(),
+        ),
+    ])
+}
+
+/// Whether a held volume is exactly the disk's: a local volume with these labels,
+/// backed by the disk's mount directory and nothing else.
+fn is_disk_volume(volume: &Volume, labels: &BTreeMap<String, String>, id: &str) -> bool {
+    volume.driver == "local"
+        && volume.labels.as_ref() == Some(labels)
+        && volume.options.as_ref() == Some(&disk_options(id))
+}
+
+/// Provision each disk's volume once the helper has mounted the disk: a local
+/// volume backed by its mount directory, with the labels the node's admission
+/// policy requires, which upstream admits where it refuses every host bind. An
+/// existing volume of that name is used only if it is exactly the disk's.
+pub(crate) async fn ensure_disk_volumes(
+    namespace: &str,
+    disks: &[crate::disk::Attached],
+    admission_policy: &str,
+) -> Result<()> {
+    if disks.is_empty() {
+        return Ok(());
+    }
+    let (_, _, mut labels) = labels(namespace, admission_policy)?;
+    labels.insert("trusted-shim.openshell/disk".into(), "v1".into());
+    for disk in disks {
+        if !crate::disk::is_mounted(&disk.id) {
+            return Err(Error::Unavailable);
+        }
+        let name = disk_volume_name(&disk.id);
+        if inspect(&name).await?.is_none() {
+            let opts: Vec<String> = disk_options(&disk.id)
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            create(&name, &labels, &opts).await?;
+        }
+        // Verify what the daemon holds, including after a concurrent create.
+        let volume = inspect(&name).await?.ok_or(Error::Unavailable)?;
+        if !is_disk_volume(&volume, &labels, &disk.id) {
+            return Err(Error::Untrusted);
+        }
+    }
+    Ok(())
+}
+
+/// Removes the disks' volumes, before the disks themselves are deleted.
+pub(crate) async fn remove_disk_volumes(disks: &[crate::disk::Attached]) -> Result<()> {
+    for disk in disks {
+        let name = disk_volume_name(&disk.id);
+        if inspect(&name).await?.is_some() {
+            docker(&["volume", "rm", &name]).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Idempotently provision each durable volume with the labels the node's
+/// upstream admission policy requires for this workspace. Existing volumes are
+/// never relabeled or adopted unless upstream admission already accepts them,
+/// and must be plain local volumes, not host binds. Volumes are never removed
+/// here: cleanup of a runtime keeps its data for later generations.
+pub(crate) async fn ensure_volumes(request: &LaunchRequest, admission_policy: &str) -> Result<()> {
+    if request.mounts.is_empty() {
+        return Ok(());
+    }
+    let (admission, workspace, mut labels) =
+        labels(&request.execution.namespace, admission_policy)?;
     labels.insert("trusted-shim.openshell/volume".into(), "v1".into());
     for mount in &request.mounts {
         let name = volume_name(request, mount)?;
         if inspect(&name).await?.is_none() {
-            let mut args = vec!["volume", "create", "--driver", "local"];
-            let pairs: Vec<String> = labels.iter().map(|(k, v)| format!("{k}={v}")).collect();
-            for pair in &pairs {
-                args.extend(["--label", pair.as_str()]);
-            }
-            args.push(&name);
-            docker(&args).await?;
+            create(&name, &labels, &[]).await?;
         }
         // Verify what the daemon holds, including after a concurrent create.
         let volume = inspect(&name).await?.ok_or(Error::Unavailable)?;
@@ -325,6 +412,49 @@ pub(crate) async fn ensure_volumes(request: &LaunchRequest, admission_policy: &s
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_disk_volume_is_used_only_if_its_labels_and_device_are_the_disks() {
+        let id = "ab".repeat(32);
+        let labels = BTreeMap::from([("openshell.ai/workspace".to_owned(), "w".to_owned())]);
+        let volume = |labels: &BTreeMap<String, String>, id: &str| Volume {
+            driver: "local".into(),
+            labels: Some(labels.clone()),
+            options: Some(disk_options(id)),
+        };
+        assert!(is_disk_volume(&volume(&labels, &id), &labels, &id));
+        let mut other = labels.clone();
+        other.insert("openshell.ai/workspace".into(), "x".into());
+        assert!(!is_disk_volume(&volume(&other, &id), &labels, &id));
+        assert!(!is_disk_volume(
+            &volume(&labels, &"cd".repeat(32)),
+            &labels,
+            &id
+        ));
+        let mut plain = volume(&labels, &id);
+        plain.options = None;
+        assert!(!is_disk_volume(&plain, &labels, &id));
+    }
+
+    #[tokio::test]
+    async fn a_disk_that_is_not_mounted_gets_no_volume() {
+        let disk = crate::disk::Attached {
+            id: "ef".repeat(32),
+            target: "/home/agent".into(),
+            bytes: 1 << 30,
+            owner: crate::disk::Owner {
+                uid: 1000,
+                gid: 1000,
+            },
+            bytes_per_inode: None,
+        };
+        assert!(matches!(
+            ensure_disk_volumes("ns", &[disk], r#"v1:{"allow_driver_config":true}"#).await,
+            Err(Error::Unavailable)
+        ));
+    }
+
     #[test]
     fn attachments_are_supported_only_by_an_acknowledged_permissive_policy() {
         let allowed = r#"v1:{"allow_driver_config":true}"#;
