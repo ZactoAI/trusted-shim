@@ -57,6 +57,27 @@ pub fn control_observation(sandbox: &DriverSandbox) -> Result<DriverSandbox> {
     Ok(result)
 }
 
+/// Serves beside the gateway what it asks of the runtime extensions its nodes
+/// run, keyed by the same names as a node's `extensions` (`mandate-v2`: the
+/// middleware's manifest, [`crate::openshell::mandates::Server::manifest`]).
+/// Unlike on a node, a failure is an error: the gateway cannot start without
+/// describing every middleware it registers.
+pub async fn extensions(
+    configs: std::collections::BTreeMap<String, serde_json::Value>,
+    stop: tokio_util::sync::CancellationToken,
+) -> Result<Vec<crate::openshell::mandates::Server>> {
+    use crate::openshell::mandates;
+    let mut servers = Vec::new();
+    for (name, value) in configs {
+        if name != mandates::EXTENSION {
+            return Err(Error::Unsupported);
+        }
+        let config = serde_json::from_value(value).map_err(|_| Error::InvalidContract)?;
+        servers.push(mandates::Server::manifest(config, stop.clone()).await?);
+    }
+    Ok(servers)
+}
+
 /// Construct only from the control plane's admitted allocation and policy.
 /// Contains workload environment; deliberately no Debug or Serialize impl.
 pub struct GatewayLaunch {

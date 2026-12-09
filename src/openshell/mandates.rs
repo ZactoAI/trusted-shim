@@ -1021,6 +1021,21 @@ mod tests {
             .await;
         assert_eq!(evaluated.unwrap_err().code(), Code::FailedPrecondition);
 
+        // Fleet starts it from the same extension names as a node's config.
+        let named = |name: &str, payload: Value| {
+            crate::openshell_gateway::extensions([(name.into(), payload)].into(), stop.clone())
+        };
+        assert!(matches!(
+            named("other-v1", json!({})).await,
+            Err(Error::Unsupported)
+        ));
+        assert!(matches!(
+            named(EXTENSION, json!({"authority_url": "https://authority"})).await,
+            Err(Error::InvalidContract)
+        ));
+        let loopback = serde_json::to_value(config("127.0.0.1:0")).unwrap();
+        assert_eq!(named(EXTENSION, loopback).await.unwrap().len(), 1);
+
         stop.cancel();
         for _ in 0..100 {
             if !server.ready() {
