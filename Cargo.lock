@@ -7806,6 +7806,7 @@ dependencies = [
  "prost",
  "prost-types",
  "protoc-bin-vendored",
+ "rcgen",
  "reqwest",
  "rusqlite",
  "russh",
