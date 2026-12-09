@@ -192,8 +192,12 @@ is rejected before launch. Workload names do not enable or bypass enforcement.
 `openshell.extensions["mandate-v2"]` makes `attestx/authority-v2` available on a node; it does not
 register workloads or change their policies. Omitting it leaves the Mandate
 client and server uninitialized. It requires an operator
-configured Authority URL and private token file, a pinned Authority public key,
-and the OpenShell extension JWT issuer, audience and pinned gateway key. Use
+configured Authority URL and private token file, the Authority's pinned key set,
+and the OpenShell extension JWT issuer, audience and pinned gateway key. The key
+set, `authority_public_key`, is the `key_set` of the Authority's `GET /v1/key`,
+`{"ed25519": "<hex>", "ml-dsa-65": "<hex>"}`: every answer must carry one valid
+signature for each key in it (trusted-rail protocol 3), so a bare ed25519 key is
+refused, and a set missing one of the Authority's keys refuses every answer. Use
 `listen` with an IP/port; `tls_cert_file` and `tls_key_file` are required unless
 listening on loopback. Credentials are regular root/current-user owned files,
 mode 0600, and cannot be symlinks. Register the service under its exact name at

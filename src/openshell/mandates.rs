@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
@@ -36,7 +37,7 @@ use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tokio_util::sync::CancellationToken;
 use tonic::{Request as Rpc, Response, Status};
 use trusted_rail_enforce::{type_request, Adapters, Observed, Typed};
-use trusted_rail_execution::{Begin, Client, HttpAuthority, Receipt};
+use trusted_rail_execution::{Begin, Client, HttpAuthority, PublicKeys, Receipt};
 
 pub const EXTENSION: &str = "mandate-v2";
 pub const CAPABILITY: &str = "runtime-extension:mandate-v2";
@@ -112,7 +113,12 @@ pub struct Config {
     pub listen: SocketAddr,
     pub authority_url: String,
     pub authority_token_file: PathBuf,
-    pub authority_public_key: String,
+    /// The Authority's whole key set, the `key_set` of its `GET /v1/key`:
+    /// `{"ed25519": "<hex>", "ml-dsa-65": "<hex>"}`. Every answer must carry
+    /// one valid signature for each key here and no other (trusted-rail
+    /// protocol 3), so a set missing one of the Authority's keys refuses
+    /// every answer.
+    pub authority_public_key: BTreeMap<String, String>,
     pub gateway_issuer: String,
     pub gateway_audience: String,
     pub gateway_public_key: String,
@@ -147,6 +153,11 @@ fn private_file(path: &Path) -> Result<Vec<u8>> {
         return Err(Error::InvalidContract);
     }
     Ok(bytes)
+}
+/// The Authority's pinned key set. An empty set, an unknown algorithm or a
+/// malformed key is a configuration error.
+fn authority_keys(set: &BTreeMap<String, String>) -> Result<PublicKeys> {
+    PublicKeys::from_hex(set).map_err(|_| Error::InvalidContract)
 }
 fn key(value: &str) -> Result<VerifyingKey> {
     let bytes: [u8; 32] = hex::decode(value)
@@ -265,9 +276,8 @@ impl Server {
         let client = Client::new(
             HttpAuthority::new(config.authority_url, token.trim().into())
                 .map_err(|_| Error::InvalidContract)?,
-            &config.authority_public_key,
-        )
-        .map_err(|_| Error::InvalidContract)?;
+            authority_keys(&config.authority_public_key)?,
+        );
         let service = Middleware {
             driver,
             client: Arc::new(client),
@@ -824,6 +834,93 @@ mod tests {
                 validate_policy(&launch, &policy).is_ok(),
                 ok,
                 "{protocol}/{tls}/{enforcement}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_authority_is_pinned_by_its_whole_key_set() {
+        use trusted_rail_execution::{sign, Error as Rail, Signer, Snapshot, State};
+        let signer = |n: u8| {
+            Signer::new(vec![
+                Box::new(SigningKey::from_bytes(&[n; 32])),
+                Box::new(ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(
+                    &[n.wrapping_add(100); 32].into(),
+                )),
+            ])
+            .unwrap()
+        };
+        let authority = signer(1);
+        let answer = sign(
+            &Snapshot {
+                protocol: 2,
+                id: "11".repeat(32),
+                request_sha256: "22".repeat(32),
+                state: State::Denied,
+                created_at: 0,
+                expires_at: 0,
+                claim: None,
+                evaluations: Vec::new(),
+                result: None,
+            },
+            &authority,
+        )
+        .unwrap();
+        let config = |key: Value| {
+            serde_json::from_value::<Config>(json!({
+                "listen":"127.0.0.1:0", "authority_url":"https://authority.example",
+                "authority_token_file":"/token", "authority_public_key": key,
+                "gateway_issuer":"gateway", "gateway_audience":"authority",
+                "gateway_public_key":"22".repeat(32)
+            }))
+        };
+        let set = authority.public_keys().to_hex();
+        assert_eq!(set.keys().collect::<Vec<_>>(), ["ed25519", "ml-dsa-65"]);
+
+        // The Authority's key set, as its GET /v1/key publishes it, verifies
+        // an answer signed with both keys.
+        let pinned = config(json!(set)).unwrap();
+        let keys = authority_keys(&pinned.authority_public_key).unwrap();
+        keys.verify::<Snapshot>(&answer).unwrap();
+
+        // Every key needs its signature: an answer missing one is refused,
+        // and so is every answer when the pinned set misses one of the
+        // Authority's keys, or is another party's.
+        let mut stripped = answer.clone();
+        stripped.signatures.retain(|e| e.algorithm == "ed25519");
+        assert!(matches!(
+            keys.verify::<Snapshot>(&stripped),
+            Err(Rail::Untrusted)
+        ));
+        let mut ed25519_only = set.clone();
+        ed25519_only.remove("ml-dsa-65");
+        let partial = authority_keys(&config(json!(ed25519_only)).unwrap().authority_public_key);
+        assert!(matches!(
+            partial.unwrap().verify::<Snapshot>(&answer),
+            Err(Rail::Untrusted)
+        ));
+        let other = signer(2).public_keys();
+        assert!(matches!(
+            other.verify::<Snapshot>(&answer),
+            Err(Rail::Untrusted)
+        ));
+
+        // A bare ed25519 key, the format before protocol 3, is no longer a
+        // configuration; nor is an empty set, an unknown algorithm or a bad key.
+        assert!(config(json!(set["ed25519"])).is_err());
+        for bad in [
+            json!({}),
+            json!({"ed448": set["ed25519"]}),
+            json!({"ed25519": "zz"}),
+            json!({"ed25519": "11"}),
+        ] {
+            let parsed = config(bad.clone()).unwrap();
+            assert!(
+                matches!(
+                    authority_keys(&parsed.authority_public_key),
+                    Err(Error::InvalidContract)
+                ),
+                "{bad}"
             );
         }
     }
