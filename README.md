@@ -204,6 +204,17 @@ mode 0600, and cannot be symlinks. Register the service under its exact name at
 the OpenShell gateway with HTTP hooks support, a 256 KiB payload bound and a
 sufficient request timeout (up to 30 seconds).
 
+A gateway on another host than its nodes, such as Fleet's embedded gateway,
+still describes every registered middleware when it starts. Register
+`attestx/authority-v2` at a loopback `grpc_endpoint` (`https://127.0.0.1:PORT`;
+one CA, and on every node the same port and a certificate for IP `127.0.0.1`),
+so each supervisor reaches the middleware on its own node. Beside the gateway,
+`Server::manifest` serves that address from a `ManifestConfig` (`listen`,
+`gateway_issuer`, `gateway_audience`, `gateway_public_key` and the TLS files).
+It answers only `Describe` and `ValidateConfig`, with the node's manifest, and
+only to the gateway's own credential. It holds no Authority credential and
+authorizes no request.
+
 Fleet carries a generic `extensions` object: up to eight versioned keys, object
 payloads, and 64 KiB in total. Every key is required: unknown adapters fail closed
 and extensions require native provisioning. Fleet compares the admitted object
