@@ -42,6 +42,8 @@ tokio-stream = { version = "0.1", features = ["net"] }
 
 fs2 = "0.4"
 tempfile = "3"
+# The provider a TLS server here installs when none is (see `transport`).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 trusted-router-transport = { git = "https://github.com/attestx/trusted-data-router", rev = "9ca1dd7bb2292deb9eedad219c2ea72568b85fbd" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
@@ -66,8 +68,8 @@ protoc-bin-vendored = "3"
 
 [dev-dependencies]
 alloy-dyn-abi = { version = "1", features = ["eip712"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio-stream = { version = "0.1", features = ["net"] }
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 futures = "0.3"
 # Signs a protocol-3 Authority answer in tests, as trusted-rail does.
 ml-dsa = "0.1.2"

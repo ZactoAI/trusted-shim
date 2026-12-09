@@ -373,6 +373,10 @@ async fn transport(
     let mut server = tonic::transport::Server::builder().concurrency_limit_per_connection(32);
     match (cert, secret) {
         (Some(cert), Some(secret)) => {
+            // tonic's TLS server takes rustls's process-wide provider, and a build that links
+            // more than one (OpenShell's crates bring aws-lc-rs, this crate ring) has none:
+            // building the server would panic. Choose ring unless the process already chose.
+            let _ = rustls::crypto::ring::default_provider().install_default();
             let identity =
                 tonic::transport::Identity::from_pem(private_file(&cert)?, private_file(&secret)?);
             server = server
@@ -1054,6 +1058,84 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(!server.ready());
+    }
+
+    /// The gateway and every node serve the middleware over TLS, on loopback, from a build
+    /// that links two rustls providers.
+    #[tokio::test]
+    async fn the_middleware_serves_tls_in_a_build_with_two_rustls_providers() {
+        use openshell_core::{
+            extension_protocol::gateway_metadata,
+            proto::middleware::v1::supervisor_middleware_client::SupervisorMiddlewareClient,
+        };
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let issued = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let private = |name: &str, pem: String| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, pem).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            path
+        };
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let stop = CancellationToken::new();
+        let _server = Server::manifest(
+            ManifestConfig {
+                listen,
+                gateway_issuer: "gateway".into(),
+                gateway_audience: "authority".into(),
+                gateway_public_key: hex::encode(key.verifying_key().to_bytes()),
+                tls_cert_file: Some(private("middleware.pem", issued.cert.pem())),
+                tls_key_file: Some(private(
+                    "middleware.key",
+                    issued.signing_key.serialize_pem(),
+                )),
+            },
+            stop.clone(),
+        )
+        .await
+        .unwrap();
+        let channel = tonic::transport::Endpoint::from_shared(format!("https://{listen}"))
+            .unwrap()
+            .tls_config(
+                tonic::transport::ClientTlsConfig::new()
+                    .ca_certificate(tonic::transport::Certificate::from_pem(issued.cert.pem())),
+            )
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let claims = json!({"iss":"gateway","aud":"authority","sub":"gateway",
+            "iat":now,"exp":now+60,"jti":"one","caller_kind":"gateway"});
+        let header = URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&json!({"alg":"EdDSA","typ":"openshell-ext+jwt"})).unwrap());
+        let signed = format!(
+            "{header}.{}",
+            URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap())
+        );
+        let signature = URL_SAFE_NO_PAD.encode(key.sign(signed.as_bytes()).to_bytes());
+        let mut request = Rpc::new(MiddlewareDescribeRequest {
+            gateway: Some(gateway_metadata(ExtensionFamily::SupervisorMiddleware)),
+        });
+        request.metadata_mut().insert(
+            "authorization",
+            format!("Bearer {signed}.{signature}").parse().unwrap(),
+        );
+        let manifest = SupervisorMiddlewareClient::new(channel)
+            .describe(request)
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(manifest.name, NAME);
+        stop.cancel();
     }
 
     #[test]
