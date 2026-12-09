@@ -4003,6 +4003,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-dsa"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+dependencies = [
+ "const-oid 0.10.3",
+ "crypto-common 0.2.2",
+ "ctutils",
+ "hybrid-array",
+ "module-lattice",
+ "pkcs8 0.11.0",
+ "shake",
+ "signature 3.0.0",
+]
+
+[[package]]
 name = "ml-kem"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7683,7 +7699,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=dcb9b26b2f188e75a9063264cc92dfa48e7274b8#dcb9b26b2f188e75a9063264cc92dfa48e7274b8"
+source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
 dependencies = [
  "async-trait",
  "hex",
@@ -7698,7 +7714,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=dcb9b26b2f188e75a9063264cc92dfa48e7274b8#dcb9b26b2f188e75a9063264cc92dfa48e7274b8"
+source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -7717,15 +7733,17 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?rev=dcb9b26b2f188e75a9063264cc92dfa48e7274b8#dcb9b26b2f188e75a9063264cc92dfa48e7274b8"
+source = "git+https://github.com/attestx/trusted-rail?rev=13ce884dc1ce63e007dc83a9adea590f98b4c7ac#13ce884dc1ce63e007dc83a9adea590f98b4c7ac"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
  "getrandom 0.2.17",
  "hex",
+ "ml-dsa",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "trusted-contracts",
  "trusted-rail",
@@ -7783,6 +7801,7 @@ dependencies = [
  "hyper-util",
  "k256",
  "libc",
+ "ml-dsa",
  "openshell-core",
  "prost",
  "prost-types",

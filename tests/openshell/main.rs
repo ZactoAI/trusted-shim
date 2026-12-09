@@ -1312,7 +1312,7 @@ async fn native_dispatch_at_remote(via_daemon: bool, broken_mandates: bool) {
                                     "listen":"127.0.0.1:0",
                                     "authority_url":"http://127.0.0.1:1",
                                     "authority_token_file":h._dir.path().join("missing-mandate-token"),
-                                    "authority_public_key":"11".repeat(32),
+                                    "authority_public_key":{"ed25519":"11".repeat(32)},
                                     "gateway_issuer":"gateway", "gateway_audience":"authority",
                                     "gateway_public_key":"22".repeat(32)
                                 }),
