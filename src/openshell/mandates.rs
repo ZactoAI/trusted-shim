@@ -278,23 +278,8 @@ impl Server {
                 key: key(&config.gateway_public_key)?,
             }),
         };
-        let mut server = tonic::transport::Server::builder().concurrency_limit_per_connection(32);
-        match (config.tls_cert_file, config.tls_key_file) {
-            (Some(cert), Some(secret)) => {
-                let identity = tonic::transport::Identity::from_pem(
-                    private_file(&cert)?,
-                    private_file(&secret)?,
-                );
-                server = server
-                    .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
-                    .map_err(|_| Error::InvalidContract)?;
-            }
-            (None, None) if config.listen.ip().is_loopback() => {}
-            _ => return Err(Error::InvalidContract),
-        }
-        let listener = tokio::net::TcpListener::bind(config.listen)
-            .await
-            .map_err(|_| Error::Unavailable)?;
+        let (mut server, listener) =
+            transport(config.listen, config.tls_cert_file, config.tls_key_file).await?;
         let ready = Arc::new(AtomicBool::new(true));
         let active = ready.clone();
         let task = tokio::spawn(async move {
@@ -310,12 +295,201 @@ impl Server {
         });
         Ok(Self { ready, task })
     }
+
+    /// Serves only what the OpenShell gateway itself asks of this middleware:
+    /// its manifest (`Describe`) and its config check (`ValidateConfig`), with
+    /// the same manifest and checks as on a node, and nothing that needs one.
+    ///
+    /// The middleware runs on every node, and a supervisor reaches it on its
+    /// own node, so the registration's `grpc_endpoint` is a loopback address.
+    /// A gateway that runs elsewhere, as Fleet's embedded gateway does, dials
+    /// the same address on its own host and finds this server there, so it can
+    /// describe the middleware without reaching any node. Only the gateway's
+    /// own credential is accepted: no sandbox runs beside it.
+    pub async fn manifest(config: ManifestConfig, stop: CancellationToken) -> Result<Self> {
+        if config.gateway_issuer.is_empty() || config.gateway_audience.is_empty() {
+            return Err(Error::InvalidContract);
+        }
+        let service = Manifest {
+            authentication: Arc::new(Authentication {
+                issuer: config.gateway_issuer,
+                audience: config.gateway_audience,
+                key: key(&config.gateway_public_key)?,
+            }),
+        };
+        let (mut server, listener) =
+            transport(config.listen, config.tls_cert_file, config.tls_key_file).await?;
+        let ready = Arc::new(AtomicBool::new(true));
+        let active = ready.clone();
+        let task = tokio::spawn(async move {
+            let _ = server
+                .add_service(
+                    SupervisorMiddlewareServer::new(service).max_decoding_message_size(1024 * 1024),
+                )
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), stop.cancelled())
+                .await;
+            active.store(false, Ordering::Release);
+        });
+        Ok(Self { ready, task })
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {
         self.task.abort();
     }
 }
+
+/// [`Server::manifest`]'s settings: the gateway-facing half of [`Config`].
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestConfig {
+    pub listen: SocketAddr,
+    pub gateway_issuer: String,
+    pub gateway_audience: String,
+    pub gateway_public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_key_file: Option<PathBuf>,
+}
+
+/// The server builder and listener for `listen`: TLS from the operator's
+/// private files, or plaintext on loopback only.
+async fn transport(
+    listen: SocketAddr,
+    cert: Option<PathBuf>,
+    secret: Option<PathBuf>,
+) -> Result<(tonic::transport::Server, tokio::net::TcpListener)> {
+    let mut server = tonic::transport::Server::builder().concurrency_limit_per_connection(32);
+    match (cert, secret) {
+        (Some(cert), Some(secret)) => {
+            let identity =
+                tonic::transport::Identity::from_pem(private_file(&cert)?, private_file(&secret)?);
+            server = server
+                .tls_config(tonic::transport::ServerTlsConfig::new().identity(identity))
+                .map_err(|_| Error::InvalidContract)?;
+        }
+        (None, None) if listen.ip().is_loopback() => {}
+        _ => return Err(Error::InvalidContract),
+    }
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    Ok((server, listener))
+}
+
+/// The manifest a gateway admits policies against: the same on every node
+/// and from [`Server::manifest`].
+fn manifest(audience: &str) -> MiddlewareManifest {
+    MiddlewareManifest {
+        name: NAME.into(),
+        service_version: env!("CARGO_PKG_VERSION").into(),
+        expected_audience: audience.into(),
+        extension: Some(http_hooks_middleware_metadata(
+            NAME,
+            openshell_core::VERSION,
+        )),
+        bindings: vec![
+            // Select upgrades too, so fail-closed denial happens before the
+            // upstream handshake rather than leaving a WebSocket bypass.
+            MiddlewareBinding {
+                operation: SupervisorMiddlewareOperation::WebsocketMessage as i32,
+                phase: SupervisorMiddlewarePhase::PreCredentials as i32,
+                max_payload_bytes: MAX_BODY,
+                ..Default::default()
+            },
+            MiddlewareBinding {
+                operation: SupervisorMiddlewareOperation::HttpRequest as i32,
+                phase: SupervisorMiddlewarePhase::PreCredentials as i32,
+                max_payload_bytes: MAX_BODY,
+                ..Default::default()
+            },
+            MiddlewareBinding {
+                operation: SupervisorMiddlewareOperation::HttpResponse as i32,
+                phase: SupervisorMiddlewarePhase::PreReturn as i32,
+                ..Default::default()
+            },
+        ],
+    }
+}
+/// `Describe` for a caller already authenticated.
+fn describe(
+    audience: &str,
+    request: Rpc<MiddlewareDescribeRequest>,
+) -> std::result::Result<Response<MiddlewareManifest>, Status> {
+    let manifest = manifest(audience);
+    validate_gateway_metadata(
+        ExtensionFamily::SupervisorMiddleware,
+        NAME,
+        manifest.extension.as_ref(),
+        request.into_inner().gateway,
+    )
+    .map_err(|_| Status::failed_precondition("HTTP hooks v2 required"))?;
+    Ok(Response::new(manifest))
+}
+/// `ValidateConfig` for a caller already authenticated.
+fn validate_config(
+    request: Rpc<ValidateConfigRequest>,
+) -> std::result::Result<Response<ValidateConfigResponse>, Status> {
+    let request = request.into_inner();
+    let valid =
+        request.middleware_name == NAME && request.config.is_none_or(|c| c.fields.is_empty());
+    Ok(Response::new(ValidateConfigResponse {
+        valid,
+        reason: if valid {
+            String::new()
+        } else {
+            "bindings come from the node's private allocation journal".into()
+        },
+    }))
+}
+
+/// The gateway's half of the middleware ([`Server::manifest`]).
+#[derive(Clone)]
+struct Manifest {
+    authentication: Arc<Authentication>,
+}
+impl Manifest {
+    fn gateway<T>(&self, request: &Rpc<T>) -> std::result::Result<(), Status> {
+        match self.authentication.verify(request)?.caller_kind.as_str() {
+            "gateway" => Ok(()),
+            _ => Err(Status::permission_denied(
+                "only the gateway describes this middleware here",
+            )),
+        }
+    }
+}
+#[tonic::async_trait]
+impl SupervisorMiddleware for Manifest {
+    type EvaluateWebSocketSessionStream = WebSocketResponseStream;
+    async fn describe(
+        &self,
+        request: Rpc<MiddlewareDescribeRequest>,
+    ) -> std::result::Result<Response<MiddlewareManifest>, Status> {
+        self.gateway(&request)?;
+        describe(&self.authentication.audience, request)
+    }
+    async fn validate_config(
+        &self,
+        request: Rpc<ValidateConfigRequest>,
+    ) -> std::result::Result<Response<ValidateConfigResponse>, Status> {
+        self.gateway(&request)?;
+        validate_config(request)
+    }
+    async fn evaluate_http_request(
+        &self,
+        _: Rpc<HttpRequestEvaluation>,
+    ) -> std::result::Result<Response<HttpRequestResult>, Status> {
+        Err(Status::failed_precondition(ON_THE_NODE))
+    }
+    async fn evaluate_web_socket_session(
+        &self,
+        _: Rpc<tonic::Streaming<WebSocketSessionEvent>>,
+    ) -> std::result::Result<Response<Self::EvaluateWebSocketSessionStream>, Status> {
+        Err(Status::failed_precondition(ON_THE_NODE))
+    }
+}
+const ON_THE_NODE: &str = "requests are authorized by the middleware on the sandbox's node";
 
 #[derive(Clone)]
 struct Middleware {
@@ -423,61 +597,14 @@ impl SupervisorMiddleware for Middleware {
         request: Rpc<MiddlewareDescribeRequest>,
     ) -> std::result::Result<Response<MiddlewareManifest>, Status> {
         self.authentication.verify(&request)?;
-        let manifest = MiddlewareManifest {
-            name: NAME.into(),
-            service_version: env!("CARGO_PKG_VERSION").into(),
-            expected_audience: self.authentication.audience.clone(),
-            extension: Some(http_hooks_middleware_metadata(
-                NAME,
-                openshell_core::VERSION,
-            )),
-            bindings: vec![
-                // Select upgrades too, so fail-closed denial happens before the
-                // upstream handshake rather than leaving a WebSocket bypass.
-                MiddlewareBinding {
-                    operation: SupervisorMiddlewareOperation::WebsocketMessage as i32,
-                    phase: SupervisorMiddlewarePhase::PreCredentials as i32,
-                    max_payload_bytes: MAX_BODY,
-                    ..Default::default()
-                },
-                MiddlewareBinding {
-                    operation: SupervisorMiddlewareOperation::HttpRequest as i32,
-                    phase: SupervisorMiddlewarePhase::PreCredentials as i32,
-                    max_payload_bytes: MAX_BODY,
-                    ..Default::default()
-                },
-                MiddlewareBinding {
-                    operation: SupervisorMiddlewareOperation::HttpResponse as i32,
-                    phase: SupervisorMiddlewarePhase::PreReturn as i32,
-                    ..Default::default()
-                },
-            ],
-        };
-        validate_gateway_metadata(
-            ExtensionFamily::SupervisorMiddleware,
-            NAME,
-            manifest.extension.as_ref(),
-            request.into_inner().gateway,
-        )
-        .map_err(|_| Status::failed_precondition("HTTP hooks v2 required"))?;
-        Ok(Response::new(manifest))
+        describe(&self.authentication.audience, request)
     }
     async fn validate_config(
         &self,
         request: Rpc<ValidateConfigRequest>,
     ) -> std::result::Result<Response<ValidateConfigResponse>, Status> {
         self.authentication.verify(&request)?;
-        let request = request.into_inner();
-        let valid =
-            request.middleware_name == NAME && request.config.is_none_or(|c| c.fields.is_empty());
-        Ok(Response::new(ValidateConfigResponse {
-            valid,
-            reason: if valid {
-                String::new()
-            } else {
-                "bindings come from the node's private allocation journal".into()
-            },
-        }))
+        validate_config(request)
     }
     async fn evaluate_http_request(
         &self,
@@ -745,6 +872,163 @@ mod tests {
                 "{field}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_gateway_describes_the_middleware_where_no_sandbox_runs() {
+        use openshell_core::{
+            extension_protocol::gateway_metadata,
+            proto::middleware::v1::supervisor_middleware_client::SupervisorMiddlewareClient,
+        };
+        use tonic::Code;
+        let key = SigningKey::from_bytes(&[42; 32]);
+        let config = |listen: &str| ManifestConfig {
+            listen: listen.parse().unwrap(),
+            gateway_issuer: "gateway".into(),
+            gateway_audience: "authority".into(),
+            gateway_public_key: hex::encode(key.verifying_key().to_bytes()),
+            tls_cert_file: None,
+            tls_key_file: None,
+        };
+        // Plaintext only on loopback, as on a node.
+        assert!(
+            Server::manifest(config("0.0.0.0:0"), CancellationToken::new())
+                .await
+                .is_err()
+        );
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let stop = CancellationToken::new();
+        let server = Server::manifest(config(&listen.to_string()), stop.clone())
+            .await
+            .unwrap();
+        assert!(server.ready());
+        let mut client = SupervisorMiddlewareClient::connect(format!("http://{listen}"))
+            .await
+            .unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let gateway = json!({"iss":"gateway","aud":"authority","sub":"gateway",
+            "iat":now,"exp":now+60,"jti":"one","caller_kind":"gateway"});
+        let supervisor = json!({"iss":"gateway","aud":"authority","sub":"spiffe://openshell/sandbox/id",
+            "iat":now,"exp":now+60,"jti":"two","caller_kind":"supervisor","sandbox_id":"id"});
+        fn rpc<T>(claims: Option<&Value>, key: &SigningKey, message: T) -> Rpc<T> {
+            let mut request = Rpc::new(message);
+            if let Some(claims) = claims {
+                let header = URL_SAFE_NO_PAD.encode(
+                    serde_json::to_vec(&json!({"alg":"EdDSA","typ":"openshell-ext+jwt"})).unwrap(),
+                );
+                let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+                let signed = format!("{header}.{payload}");
+                let signature = URL_SAFE_NO_PAD.encode(key.sign(signed.as_bytes()).to_bytes());
+                request.metadata_mut().insert(
+                    "authorization",
+                    format!("Bearer {signed}.{signature}").parse().unwrap(),
+                );
+            }
+            request
+        }
+        let describe = || MiddlewareDescribeRequest {
+            gateway: Some(gateway_metadata(ExtensionFamily::SupervisorMiddleware)),
+        };
+
+        // The same manifest a node gives, so the gateway admits the same policies.
+        let manifest = client
+            .describe(rpc(Some(&gateway), &key, describe()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(manifest, super::manifest("authority"));
+        assert_eq!(manifest.name, NAME);
+        assert_eq!(
+            client
+                .describe(rpc(
+                    Some(&gateway),
+                    &key,
+                    MiddlewareDescribeRequest::default()
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::FailedPrecondition
+        );
+        let validate = |name: &str| ValidateConfigRequest {
+            middleware_name: name.into(),
+            ..Default::default()
+        };
+        assert!(
+            client
+                .validate_config(rpc(Some(&gateway), &key, validate(NAME)))
+                .await
+                .unwrap()
+                .into_inner()
+                .valid
+        );
+        assert!(
+            !client
+                .validate_config(rpc(Some(&gateway), &key, validate("other")))
+                .await
+                .unwrap()
+                .into_inner()
+                .valid
+        );
+
+        // Only the gateway, and nothing a node does.
+        assert_eq!(
+            client
+                .describe(rpc(None, &key, describe()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+        assert_eq!(
+            client
+                .describe(rpc(
+                    Some(&gateway),
+                    &SigningKey::from_bytes(&[43; 32]),
+                    describe()
+                ))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::Unauthenticated
+        );
+        assert_eq!(
+            client
+                .describe(rpc(Some(&supervisor), &key, describe()))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .validate_config(rpc(Some(&supervisor), &key, validate(NAME)))
+                .await
+                .unwrap_err()
+                .code(),
+            Code::PermissionDenied
+        );
+        #[allow(deprecated)] // the unary hook nodes refuse too
+        let evaluated = client
+            .evaluate_http_request(rpc(Some(&gateway), &key, HttpRequestEvaluation::default()))
+            .await;
+        assert_eq!(evaluated.unwrap_err().code(), Code::FailedPrecondition);
+
+        stop.cancel();
+        for _ in 0..100 {
+            if !server.ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!server.ready());
     }
 
     #[test]
