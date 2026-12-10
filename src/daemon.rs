@@ -112,6 +112,14 @@ pub enum Command {
     DeleteDisks {
         execution: ExecutionIdentity,
     },
+    /// Moves a deleted Docker allocation's disks named `disks` to the native
+    /// driver's ids for the same allocation, before its first policy-bound
+    /// launch as `user`; see `DockerDriver::hand_over_disks`.
+    AdoptDisks {
+        execution: ExecutionIdentity,
+        disks: Vec<String>,
+        user: String,
+    },
     /// A bounded window of a runtime's output; see `DockerDriver::read_logs`.
     Logs {
         execution: ExecutionIdentity,
@@ -429,6 +437,13 @@ impl Daemon {
                         .as_array_mut()
                         .unwrap()
                         .push(json!("openshell-disks-v1"));
+                    // A pod's Docker disks move to its policy-bound launch.
+                    if self.driver.as_ref().is_some_and(DockerDriver::has_disks) {
+                        value["features"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push(json!("openshell-disk-adoption-v1"));
+                    }
                 }
                 if self.tee.is_some() {
                     value["features"]
@@ -606,6 +621,27 @@ impl Daemon {
                     },
                 }
                 Ok(json!({"deleted": true}))
+            }
+            Command::AdoptDisks {
+                execution,
+                disks,
+                user,
+            } => {
+                // Only to a node whose native driver takes disks; the image keeps its owner.
+                if !self
+                    .openshell
+                    .as_ref()
+                    .is_some_and(|n| n.attachments && n.driver.has_disks())
+                {
+                    return Err(Error::Unsupported);
+                }
+                let owner = crate::disk::Owner::parse(&user)?;
+                let target = crate::openshell_lifecycle::slot(&execution)?;
+                let adopted = self
+                    .docker()?
+                    .hand_over_disks(&execution, &disks, owner, &target)
+                    .await?;
+                Ok(json!({"adopted": adopted}))
             }
             Command::Logs {
                 execution,

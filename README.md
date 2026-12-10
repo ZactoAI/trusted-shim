@@ -57,7 +57,7 @@ connection sends one bounded JSON request and closes its write half:
 
 The reply has `protocol` and either `result` or `error`. Operations are
 `capabilities`, `launch`, `inspect`, `stop`, `resume`, `delete`, `delete_disks`,
-`logs`, `network`, `allocate` and `provision`. A request runs to completion even if the caller
+`adopt_disks`, `logs`, `network`, `allocate` and `provision`. A request runs to completion even if the caller
 disconnects.
 
 Other modes: `--probe-machine` reports the TEE devices it sees (not a successful
@@ -112,6 +112,7 @@ uses only what a node advertises.
 | `openshell-provisioning-v1`, `openshell-allocation-v1` | A native OpenShell endpoint is configured |
 | `openshell-attachments-v1` | Native GPUs and durable volumes |
 | `openshell-disks-v1` | A policy-bound launch's top-level `disks`, bound into its native sandbox. Offered with `openshell-attachments-v1` on a node whose disk helper passes its check |
+| `openshell-disk-adoption-v1` | `adopt_disks`: a deleted Docker allocation's disks move to its policy-bound launch. Offered with `openshell-disks-v1` where the Docker driver has disks too |
 | `runtime-disks-tee-v1` | `driver_options.disks` on the TEE driver, attached inside the confidential VM |
 | `openshell-local-services-v1`, `openshell-service-health-v1`, `openshell-tcp-services-v1`, `openshell-ingress-v1` | Native services, their health, TCP services and restricted ingress |
 

@@ -115,9 +115,19 @@ checks the filesystem with `e2fsck -p`.
 
 The shim is not root, and Docker's volume driver can't loop-mount, so a root
 helper, `trusted-shim-disk`, run through `sudo -n`, owns the images and mounts.
-It takes one of three operations (attach, detach, delete) on a disk id the shim
-derived, and keeps each image complete under its final name or not there at
+It takes one of four operations (attach, detach, delete, adopt) on disk ids the
+shim derived, and keeps each image complete under its final name or not there at
 all.
+
+The Docker and native drivers derive an allocation's disk ids from different
+slots, so an allocation that moves from Docker to a policy-bound launch would
+find no disk of its own. `adopt_disks` moves them: given the native launch's
+execution, its disk names and its `user`, the Docker driver hands over each disk
+its record holds, and the helper renames the image to the native id. Only an
+allocation whose Docker generation is deleted, has no container, and is older
+than the native one hands its disks over, and only to the same `uid:gid`: the
+image keeps its owner. The helper refuses while the disk is mounted or both ids
+hold an image, and the same adoption again finds it done.
 
 ### Runs to completion
 

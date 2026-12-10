@@ -25,6 +25,7 @@ fn main() -> ExitCode {
     match disk::execute(std::path::Path::new(disk::ROOT), &op) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Refusal::Shrink) => ExitCode::from(disk::EXIT_SHRINK as u8),
+        Err(Refusal::Conflict) => ExitCode::from(disk::EXIT_CONFLICT as u8),
         Err(Refusal::Failed) => ExitCode::FAILURE,
     }
 }

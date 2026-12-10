@@ -350,6 +350,62 @@ pub const MAX_STOP_TIMEOUT_S: u32 = 3600;
 /// How long a Docker command may take beyond a stop's grace period.
 const STOP_MARGIN_S: u64 = 60;
 
+/// Which of `record`'s disks named `names` move, as (name, from id, to id):
+/// see `DockerDriver::hand_over_disks`. It refuses the whole handover unless
+/// the allocation is deleted, has no container, is of an earlier generation
+/// than `execution`, and every disk to move is owned by `owner`.
+fn plan_handover(
+    slot: &str,
+    record: &Record,
+    running: bool,
+    execution: &ExecutionIdentity,
+    names: &[String],
+    owner: crate::disk::Owner,
+    target: &str,
+) -> Result<Vec<(String, String, String)>> {
+    if names.is_empty()
+        || names.len() > 16
+        || names.iter().any(|name| {
+            crate::disk::Disk {
+                name: name.clone(),
+                target: "/disk".into(),
+                bytes: crate::disk::MIN_BYTES,
+                bytes_per_inode: None,
+            }
+            .validate()
+            .is_err()
+        })
+        || target == slot
+    {
+        return Err(Error::InvalidContract);
+    }
+    if record.phase != Phase::Deleted
+        || running
+        || record.execution.generation >= execution.generation
+    {
+        return Err(Error::Ownership);
+    }
+    let moves: Vec<_> = names
+        .iter()
+        .filter_map(|name| {
+            let from = crate::disk::id(slot, name);
+            record
+                .disks
+                .iter()
+                .find(|d| d.id == from)
+                .map(|d| (name.clone(), d, crate::disk::id(target, name)))
+        })
+        .collect();
+    // A disk owned by another user would not be the launch's to write.
+    if moves.iter().any(|(_, disk, _)| disk.owner != owner) {
+        return Err(Error::InvalidContract);
+    }
+    Ok(moves
+        .into_iter()
+        .map(|(name, disk, to)| (name, disk.id.clone(), to))
+        .collect())
+}
+
 fn hash(value: &impl Serialize) -> Result<String> {
     // Convert through Value to sort all maps, including driver-specific options.
     let mut value = serde_json::to_value(value).map_err(|_| Error::InvalidContract)?;
@@ -1075,6 +1131,45 @@ impl DockerDriver {
             self.save(&slot, &record)?;
         }
         Ok(())
+    }
+
+    /// Hands this allocation's disks named `names` to another driver's launch
+    /// of the same allocation: each image moves to its id under `target`, that
+    /// driver's slot for `execution`, with its data, size and owner. Only a
+    /// deleted allocation of an earlier generation, with no container, hands
+    /// them over, and only to a launch as the same user. Returns the names
+    /// moved now; a disk handed over before is no longer this allocation's.
+    pub async fn hand_over_disks(
+        &self,
+        execution: &ExecutionIdentity,
+        names: &[String],
+        owner: crate::disk::Owner,
+        target: &str,
+    ) -> Result<Vec<String>> {
+        let slot = self.slot(execution)?;
+        let _lock = self.lock(&slot).await?;
+        let Some(mut record) = self.read(&slot)? else {
+            return Ok(Vec::new());
+        };
+        let running = Self::container(&slot, &record).await?.is_some();
+        let moves = plan_handover(&slot, &record, running, execution, names, owner, target)?;
+        let helper = match moves.is_empty() {
+            true => return Ok(Vec::new()),
+            false => self.disks.as_ref().ok_or(Error::Unsupported)?,
+        };
+        let mut moved = Vec::new();
+        for (name, from, to) in moves {
+            helper
+                .run(&crate::disk::Op::Adopt {
+                    from: from.clone(),
+                    to,
+                })
+                .await?;
+            record.disks.retain(|d| d.id != from);
+            self.save(&slot, &record)?;
+            moved.push(name);
+        }
+        Ok(moved)
     }
 
     /// Makes the shim's isolated network once, and checks on every use that
@@ -2445,6 +2540,76 @@ mod isolation_tests {
             .map(|d| json!({"Type":"bind","Source":d.source(),"Target":d.target}))
             .collect();
         json!({"State":{"Status":"running"},"HostConfig":host})
+    }
+
+    #[test]
+    fn only_a_deleted_earlier_allocation_hands_its_disks_over_to_the_same_user() {
+        let dir = tempfile::tempdir().unwrap();
+        let driver = driver(&dir);
+        let request = request(json!({"user":"1000:1000","disks":home()}), json!([]));
+        let (mut record, _) = record(&driver, &request);
+        let slot = driver.slot(&request.execution).unwrap();
+        let mut next = request.execution.clone();
+        next.generation += 1;
+        let owner = crate::disk::Owner {
+            uid: 1000,
+            gid: 1000,
+        };
+        let home = vec!["home".to_owned()];
+        let target = "n".repeat(64);
+        let plan =
+            |record: &Record, running, execution: &ExecutionIdentity, names: &[String], owner| {
+                plan_handover(&slot, record, running, execution, names, owner, &target)
+            };
+        // A running allocation keeps its disks.
+        assert!(matches!(
+            plan(&record, false, &next, &home, owner),
+            Err(Error::Ownership)
+        ));
+        record.phase = Phase::Deleted;
+        assert_eq!(
+            plan(&record, false, &next, &home, owner).unwrap(),
+            vec![(
+                "home".into(),
+                crate::disk::id(&slot, "home"),
+                crate::disk::id(&target, "home")
+            )]
+        );
+        // Not while its container exists, nor to a generation that isn't later.
+        assert!(matches!(
+            plan(&record, true, &next, &home, owner),
+            Err(Error::Ownership)
+        ));
+        assert!(matches!(
+            plan(&record, false, &request.execution, &home, owner),
+            Err(Error::Ownership)
+        ));
+        // Another user's disk would not be the launch's to write.
+        let other = crate::disk::Owner {
+            uid: 10000,
+            gid: 10000,
+        };
+        assert!(matches!(
+            plan(&record, false, &next, &home, other),
+            Err(Error::InvalidContract)
+        ));
+        // A name the allocation has no disk of moves nothing; a bad one is refused.
+        assert_eq!(
+            plan(&record, false, &next, &["cache".into()], owner).unwrap(),
+            vec![]
+        );
+        for bad in [vec![], vec!["Home".to_owned()], vec!["a".repeat(33)]] {
+            assert!(
+                matches!(
+                    plan(&record, false, &next, &bad, owner),
+                    Err(Error::InvalidContract)
+                ),
+                "{bad:?}"
+            );
+        }
+        // Handed over, the disk is no longer the allocation's.
+        record.disks.clear();
+        assert_eq!(plan(&record, false, &next, &home, owner).unwrap(), vec![]);
     }
 
     #[test]
