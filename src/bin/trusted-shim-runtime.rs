@@ -55,6 +55,18 @@ async fn run() -> Result<()> {
         } else {
             trusted_shim::daemon::DaemonConfig::default()
         };
+        // The daemon's journal is the node's account of its allocations: info by
+        // default, RUST_LOG when set. Only --serve logs; the other modes answer on
+        // stdout and are read by their caller.
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                    tracing_subscriber::EnvFilter::new("trusted_shim=info,warn")
+                }),
+            )
+            .with_writer(std::io::stderr)
+            .with_ansi(false)
+            .try_init();
         let stop = tokio_util::sync::CancellationToken::new();
         let signal = stop.clone();
         tokio::spawn(async move {

@@ -107,32 +107,50 @@ impl OpenShellRuntime {
         payload: ProvisionRequest,
         attestation: Option<&crate::tee::AttestationGate>,
     ) -> Result<ProvisioningStatus> {
-        if payload
-            .request
-            .extensions
-            .contains_key(crate::openshell::mandates::EXTENSION)
-            && !self.mandate_server.as_ref().is_some_and(|s| s.ready())
-        {
-            return Err(Error::Unsupported);
-        }
-        if !payload.request.services.is_empty() && self.supervisor_image.is_none() {
-            return Err(Error::Unsupported);
-        }
-        let native = payload.validate_native()?;
-        // A lazy channel leaves idempotent inspection/cleanup independent of a
-        // gateway outage. First-time dispatch still requires successful Consume.
-        let ledger = RemoteLedger::from_channel(
-            self.endpoint.connect_lazy(),
-            &payload.ledger_token,
-            payload.request.execution.clone(),
-        )
-        .map_err(|_| Error::Untrusted)?;
+        use crate::openshell_lifecycle::LaunchStep;
+        let mut step = LaunchStep::MandateServer;
+        let checked = (|| {
+            if payload
+                .request
+                .extensions
+                .contains_key(crate::openshell::mandates::EXTENSION)
+                && !self.mandate_server.as_ref().is_some_and(|s| s.ready())
+            {
+                return Err(Error::Unsupported);
+            }
+            step = LaunchStep::Supervisor;
+            if !payload.request.services.is_empty() && self.supervisor_image.is_none() {
+                return Err(Error::Unsupported);
+            }
+            step = LaunchStep::NativeValidation;
+            let native = payload.validate_native()?;
+            // A lazy channel leaves idempotent inspection/cleanup independent of a
+            // gateway outage. First-time dispatch still requires successful Consume.
+            step = LaunchStep::Ledger;
+            let ledger = RemoteLedger::from_channel(
+                self.endpoint.connect_lazy(),
+                &payload.ledger_token,
+                payload.request.execution.clone(),
+            )
+            .map_err(|_| Error::Untrusted)?;
+            step = LaunchStep::Grant;
+            Ok((native, ledger, payload.grant()?))
+        })();
+        let (native, ledger, grant) = match checked {
+            Ok(checked) => checked,
+            Err(error) => {
+                self.driver
+                    .refuse(&payload.request.execution, step, &error)
+                    .await;
+                return Err(error);
+            }
+        };
         self.driver
             .launch_with_attestation(
                 &payload.request,
                 native,
                 &payload.authorization,
-                &payload.grant()?,
+                &grant,
                 &ledger,
                 attestation,
             )

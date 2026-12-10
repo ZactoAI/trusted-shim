@@ -82,6 +82,41 @@ pub enum ProvisioningPhase {
     Deleted,
 }
 
+/// The step of a provision that refused it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchStep {
+    /// The launch asks for `mandate-v2` and this node's mandate server is not up.
+    MandateServer,
+    /// The launch has services and the node has no supervisor image.
+    Supervisor,
+    NativeValidation,
+    Ledger,
+    Grant,
+    /// The launch's attestation or proof requirements.
+    Trust,
+    Authorization,
+    /// The slot or its sandbox belongs to another execution.
+    Ownership,
+    Attestation,
+    Disks,
+    Dispatch,
+    /// The policy grant was not consumed.
+    Consume,
+    Send,
+}
+
+/// Why the last provision of an allocation was refused. Kept on its record
+/// until a launch succeeds; it names the error's kind, never its detail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub step: LaunchStep,
+    pub error: String,
+    /// Unix seconds.
+    pub at: u64,
+}
+
 /// No native spec, environment, credentials or platform diagnostic messages.
 #[derive(Clone, Debug, Serialize)]
 pub struct ProvisioningStatus {
@@ -94,6 +129,9 @@ pub struct ProvisioningStatus {
     /// This is not a service route or a declaration of application readiness.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub native_observation_base64: Option<String>,
+    /// Why its last provision was refused, until one succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<Refusal>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,6 +153,8 @@ struct Record {
     /// Its image-file disks, bound into the sandbox; they outlive its generations.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     disks: Vec<crate::disk::Attached>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_error: Option<Refusal>,
 }
 
 /// An allocation's native slot: the same for each of its generations on its node.
@@ -321,6 +361,7 @@ impl ManagedNativeDriver {
             execution: record.execution.clone(),
             sandbox_id: record.sandbox_id.clone(),
             phase: record.phase,
+            last_error: record.last_error.clone(),
             native_observation_base64: sandbox
                 .and_then(|s| crate::openshell_gateway::control_observation(s).ok())
                 .map(|s| STANDARD.encode(s.encode_to_vec())),
@@ -360,6 +401,77 @@ impl ManagedNativeDriver {
         ledger: &dyn AuthorizationLedger,
         attestation: Option<&crate::tee::AttestationGate>,
     ) -> Result<ProvisioningStatus> {
+        let mut step = LaunchStep::Trust;
+        let launched = self
+            .launch_steps(
+                request,
+                prepared,
+                authorization,
+                grant,
+                ledger,
+                attestation,
+                &mut step,
+            )
+            .await;
+        if let Err(error) = &launched {
+            self.refuse(&request.execution, step, error).await;
+        }
+        launched
+    }
+
+    /// Logs a refused provision and keeps the reason on the allocation's record,
+    /// if it has one for this execution. Recording it is best effort.
+    pub async fn refuse(&self, execution: &ExecutionIdentity, step: LaunchStep, error: &Error) {
+        tracing::warn!(
+            namespace = %execution.namespace,
+            workload = %execution.workload,
+            allocation = %execution.allocation_id,
+            generation = execution.generation,
+            ?step,
+            error = ?error,
+            "provision refused"
+        );
+        let refusal = Refusal {
+            step,
+            error: format!("{error:?}"),
+            at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+        };
+        let recorded = async {
+            let slot = self.slot(execution)?;
+            let _lock = self.lock(&slot).await?;
+            match self.read(&slot)? {
+                Some(mut record)
+                    if record.execution == *execution
+                        && !matches!(
+                            record.phase,
+                            ProvisioningPhase::Deleting | ProvisioningPhase::Deleted
+                        ) =>
+                {
+                    record.last_error = Some(refusal);
+                    self.save(&slot, &record, false)
+                }
+                _ => Ok(()),
+            }
+        }
+        .await;
+        if let Err(e) = recorded {
+            tracing::warn!(allocation = %execution.allocation_id, error = ?e, "refusal not recorded");
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_steps(
+        &self,
+        request: &LaunchRequest,
+        prepared: NativeCreate,
+        authorization: &EvaluationRequest,
+        grant: &ExecutionGrant,
+        ledger: &dyn AuthorizationLedger,
+        attestation: Option<&crate::tee::AttestationGate>,
+        step: &mut LaunchStep,
+    ) -> Result<ProvisioningStatus> {
         if let Some(gate) = attestation {
             gate.validate_request(request)?;
         } else if request.trust.attestation != AttestationRequirement::SkipNonTee
@@ -372,9 +484,11 @@ impl ManagedNativeDriver {
         if request.trust.policy_proof != ProofRequirement::NotRequired {
             return Err(Error::Unsupported);
         }
+        *step = LaunchStep::Authorization;
         let digest = execution_digest(authorization, grant)?;
         prepared.validate_authorization(request, authorization)?;
         let services = crate::openshell_services::AdmittedServices::prepare(request, &prepared)?;
+        *step = LaunchStep::Ownership;
         let slot = self.slot(&request.execution)?;
         let _lock = self.lock(&slot).await?;
         if let Some(mut old) = self.read(&slot)? {
@@ -411,6 +525,7 @@ impl ManagedNativeDriver {
         // Hashes bind the exact launch, native protobuf and policy; bearer
         // tokens never enter the RA witness. Do not consume the policy grant
         // until the synchronous RA gate has accepted the receipt.
+        *step = LaunchStep::Attestation;
         let admission = if let Some(gate) = attestation {
             let admission = gate
                 .authorize(&request.execution, &prepared.authorization_parameters())
@@ -420,6 +535,7 @@ impl ManagedNativeDriver {
         } else {
             None
         };
+        *step = LaunchStep::Disks;
         let disks = match &prepared
             .sandbox
             .spec
@@ -448,6 +564,7 @@ impl ManagedNativeDriver {
             services,
             mandates: super::mandates::binding(request)?,
             disks,
+            last_error: None,
         };
         // Idempotent and never consumes authority; upstream admission inspects
         // these volumes, so they must exist before native validation. A disk's
@@ -463,13 +580,16 @@ impl ManagedNativeDriver {
         self.native
             .ensure_disk_volumes(request, &record.disks)
             .await?;
+        *step = LaunchStep::Dispatch;
         let dispatch = self.native.prepare_dispatch(prepared).await?;
         self.save(&slot, &record, true)?;
+        *step = LaunchStep::Consume;
         ledger
             .consume(grant, &request.execution, &digest)
             .await
             .map_err(|_| Error::Untrusted)?;
         execution_digest(authorization, grant)?; // consumption may outlive validity
+        *step = LaunchStep::Send;
         record.phase = ProvisioningPhase::Dispatched;
         self.save(&slot, &record, false)?;
         execution_digest(authorization, grant)?;
@@ -652,6 +772,7 @@ impl ManagedNativeDriver {
             instance_id: None,
             services: None,
             disks: Vec::new(),
+            last_error: None,
         };
         self.save(&slot, &record, false)?;
         Ok(Self::status(&record, None))
@@ -740,5 +861,24 @@ impl ManagedNativeDriver {
         }
         record.phase = ProvisioningPhase::Stopped;
         self.save(&slot, &record, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_record_from_before_refusals_were_kept_still_loads() {
+        let record: super::Record = serde_json::from_value(serde_json::json!({
+            "execution": {"namespace": "n", "workload": "w", "allocation_id": "a",
+                "lease_id": "l", "generation": 1, "node_id": "node"},
+            "launch_sha256": "", "native_sha256": "", "authorization_sha256": "",
+            "sandbox_id": "", "sandbox_name": "", "workspace": "ws",
+            "phase": "reserved", "instance_id": null
+        }))
+        .unwrap();
+        assert!(record.last_error.is_none());
+        assert!(!serde_json::to_string(&record)
+            .unwrap()
+            .contains("last_error"));
     }
 }
