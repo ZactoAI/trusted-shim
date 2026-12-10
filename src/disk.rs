@@ -26,6 +26,9 @@ pub const MAX_BYTES: u64 = 16 << 40;
 pub const EXIT_SHRINK: i32 = 3;
 /// The helper's exit status for arguments it does not take.
 pub const EXIT_USAGE: i32 = 2;
+/// The helper's exit status when an adoption finds the disk in use, or both
+/// images present.
+pub const EXIT_CONFLICT: i32 = 4;
 /// mkfs, e2fsck and resize2fs of a large image can take minutes.
 const HELPER_TIMEOUT: Duration = Duration::from_secs(900);
 /// The system tools the helper runs: e2fsprogs' and util-linux's.
@@ -193,6 +196,11 @@ pub enum Op {
     Detach { id: String },
     /// Detaches the disk and deletes its image.
     Delete { id: String },
+    /// Moves detached disk `from`'s image to id `to`, for the same allocation
+    /// under another driver: its data, size and owner stay. Done when `to`
+    /// holds the image and `from` none; refused while `from` is attached or
+    /// both hold one.
+    Adopt { from: String, to: String },
     /// Succeeds when the helper runs as root and finds every tool it uses.
     Check,
 }
@@ -217,6 +225,7 @@ impl Op {
             .collect(),
             Self::Detach { id } => vec!["detach".into(), id.clone()],
             Self::Delete { id } => vec!["delete".into(), id.clone()],
+            Self::Adopt { from, to } => vec!["adopt".into(), from.clone(), to.clone()],
             Self::Check => vec!["check".into()],
         }
     }
@@ -241,10 +250,19 @@ impl Op {
             [op, id] if op == "detach" => Self::Detach { id: id.clone() },
             [op, id] if op == "delete" => Self::Delete { id: id.clone() },
             [op] if op == "check" => return Ok(Self::Check),
+            [op, from, to] if op == "adopt" => {
+                if !valid_id(from) || !valid_id(to) || from == to {
+                    return Err(Error::InvalidContract);
+                }
+                return Ok(Self::Adopt {
+                    from: from.clone(),
+                    to: to.clone(),
+                });
+            }
             _ => return Err(Error::InvalidContract),
         };
         let (Self::Attach { id, .. } | Self::Detach { id } | Self::Delete { id }) = &op else {
-            unreachable!("check returned above");
+            unreachable!("check and adopt returned above");
         };
         if !valid_id(id)
             || matches!(&op, Self::Attach { bytes, bytes_per_inode, .. }
@@ -332,6 +350,7 @@ impl Helper {
         match status.code() {
             Some(0) => Ok(()),
             Some(EXIT_SHRINK) => Err(Error::InvalidContract),
+            Some(EXIT_CONFLICT) => Err(Error::Ownership),
             _ => Err(Error::Unavailable),
         }
     }
@@ -365,6 +384,8 @@ fn paths(root: &Path, id: &str) -> Paths {
 #[derive(Debug, Eq, PartialEq)]
 pub enum Refusal {
     Shrink,
+    /// An adoption whose disk is attached, or whose two ids both hold an image.
+    Conflict,
     Failed,
 }
 
@@ -372,8 +393,7 @@ pub enum Refusal {
 /// operation at a time per disk, and each is idempotent, so a caller retries
 /// one that it lost.
 pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
-    use fs2::FileExt;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::DirBuilderExt;
     let id = match op {
         // Read-only: it changes nothing on the machine.
         Op::Check => {
@@ -381,6 +401,22 @@ pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
                 .is_empty()
                 .then_some(())
                 .ok_or(Refusal::Failed)
+        }
+        Op::Adopt { from, to } => {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o711)
+                .create(root)
+                .map_err(|_| Refusal::Failed)?;
+            // Both disks' locks, in one order, so two adoptions never wait on each other.
+            let (from, to) = (paths(root, from), paths(root, to));
+            let (first, second) = if from.lock < to.lock {
+                (&from, &to)
+            } else {
+                (&to, &from)
+            };
+            let _locks = (lock(first)?, lock(second)?);
+            return adopt(root, &from, &to);
         }
         Op::Attach { id, .. } | Op::Detach { id } | Op::Delete { id } => id,
     };
@@ -391,21 +427,7 @@ pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
         .create(root)
         .map_err(failed)?;
     let p = paths(root, id);
-    // A delete removes the lock file while holding it, so a lock taken on a
-    // file that is no longer at its path guards nothing: take it again.
-    let _lock = loop {
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(&p.lock)
-            .map_err(failed)?;
-        lock.lock_exclusive().map_err(failed)?;
-        if same_file(&lock, &p.lock).map_err(failed)? {
-            break lock;
-        }
-    };
+    let _lock = lock(&p)?;
     match op {
         Op::Attach {
             bytes,
@@ -429,8 +451,62 @@ pub fn execute(root: &Path, op: &Op) -> std::result::Result<(), Refusal> {
             remove(std::fs::remove_file(&p.lock))?;
             sync_dir(root)
         }
-        Op::Check => Ok(()), // answered above
+        Op::Check | Op::Adopt { .. } => Ok(()), // answered above
     }
+}
+
+/// The disk's lock. A delete removes the lock file while holding it, so a
+/// lock taken on a file that is no longer at its path guards nothing: take it
+/// again.
+fn lock(p: &Paths) -> std::result::Result<std::fs::File, Refusal> {
+    use fs2::FileExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    loop {
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&p.lock)
+            .map_err(|_| Refusal::Failed)?;
+        lock.lock_exclusive().map_err(|_| Refusal::Failed)?;
+        if same_file(&lock, &p.lock).map_err(|_| Refusal::Failed)? {
+            return Ok(lock);
+        }
+    }
+}
+
+/// Moves `from`'s image to `to` with both disks' locks held. A rename keeps
+/// the filesystem, its size and its owner, and is atomic: a lost adoption is
+/// either undone or done, and the same adoption again finishes it.
+fn adopt(root: &Path, from: &Paths, to: &Paths) -> std::result::Result<(), Refusal> {
+    let exists = |path: &Path| path.try_exists().map_err(|_| Refusal::Failed);
+    match (exists(&from.image)?, exists(&to.image)?) {
+        // Done before, or nothing to move.
+        (false, _) => return Ok(()),
+        (true, true) => return Err(Refusal::Conflict),
+        (true, false) => {}
+    }
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").map_err(|_| Refusal::Failed)?;
+    let mounted_at = |p: &Paths| {
+        p.mountpoint
+            .to_str()
+            .is_some_and(|m| mounted(&mountinfo, m).is_some())
+    };
+    if mounted_at(from) || mounted_at(to) || !loops(&from.image)?.is_empty() {
+        return Err(Refusal::Conflict);
+    }
+    // An incomplete image of `to` is no disk: a create starts it again.
+    remove(std::fs::remove_file(&to.partial))?;
+    std::fs::rename(&from.image, &to.image).map_err(|_| Refusal::Failed)?;
+    sync_dir(root)?;
+    // What is left of `from` is empty: its mountpoint, seed and partial image.
+    remove(std::fs::remove_file(&from.partial))?;
+    remove(std::fs::remove_dir_all(&from.seed))?;
+    remove(std::fs::remove_dir(&from.mountpoint))?;
+    // As a delete does, the lock file it holds goes too.
+    remove(std::fs::remove_file(&from.lock))?;
+    sync_dir(root)
 }
 
 /// Whether `path` still names the open `file`.
@@ -727,6 +803,10 @@ mod tests {
             },
             Op::Detach { id: id.clone() },
             Op::Delete { id: id.clone() },
+            Op::Adopt {
+                from: id.clone(),
+                to: "b".repeat(64),
+            },
             Op::Check,
         ] {
             assert_eq!(Op::parse(&op.args()).unwrap(), op);
@@ -750,6 +830,11 @@ mod tests {
             args(&["delete", &id, "extra"]),
             args(&["check", &id]),
             args(&["format", &id]),
+            args(&["adopt", &id]),
+            args(&["adopt", &id, &id]),
+            args(&["adopt", &id, &short]),
+            args(&["adopt", &upper, &id]),
+            args(&["adopt", &id, &"b".repeat(64), "extra"]),
         ] {
             assert!(Op::parse(&bad).is_err(), "{bad:?}");
         }
@@ -851,6 +936,55 @@ mod tests {
             bytes_per_inode: None,
         };
         assert_eq!(attached.source(), Path::new(ROOT).join(&a).join("data"));
+    }
+
+    #[test]
+    fn an_adoption_moves_a_detached_image_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("disks");
+        let (from, to) = ("a".repeat(64), "b".repeat(64));
+        let adopt = || {
+            execute(
+                &root,
+                &Op::Adopt {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+            )
+        };
+        // Nothing to move: nothing changes.
+        adopt().unwrap();
+        assert!(!root.join(format!("{to}.img")).exists());
+        std::fs::write(root.join(format!("{from}.img")), b"ext4 data").unwrap();
+        std::fs::create_dir(root.join(&from)).unwrap();
+        adopt().unwrap();
+        assert_eq!(
+            std::fs::read(root.join(format!("{to}.img"))).unwrap(),
+            b"ext4 data"
+        );
+        assert!(!root.join(format!("{from}.img")).exists());
+        assert!(
+            !root.join(&from).exists(),
+            "its empty mountpoint goes with it"
+        );
+        assert!(!root.join(format!("{from}.lock")).exists());
+        // The same adoption again finds it done.
+        adopt().unwrap();
+        assert_eq!(
+            std::fs::read(root.join(format!("{to}.img"))).unwrap(),
+            b"ext4 data"
+        );
+        // Two images: neither is overwritten.
+        std::fs::write(root.join(format!("{from}.img")), b"other").unwrap();
+        assert_eq!(adopt(), Err(Refusal::Conflict));
+        assert_eq!(
+            std::fs::read(root.join(format!("{from}.img"))).unwrap(),
+            b"other"
+        );
+        assert_eq!(
+            std::fs::read(root.join(format!("{to}.img"))).unwrap(),
+            b"ext4 data"
+        );
     }
 
     #[test]

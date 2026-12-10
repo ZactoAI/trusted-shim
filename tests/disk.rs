@@ -117,3 +117,41 @@ fn file_slots(path: &Path) -> u64 {
     assert_eq!(unsafe { libc::statvfs(path.as_ptr(), &mut stat) }, 0);
     stat.f_files as u64
 }
+
+#[test]
+#[ignore]
+fn an_adopted_disk_keeps_its_data_size_and_owner() {
+    assert_eq!(unsafe { libc::geteuid() }, 0, "needs root");
+    let dir = tempfile::tempdir_in("/var/tmp").unwrap();
+    let root = dir.path().join("disks");
+    let (from, to) = ("a".repeat(64), "b".repeat(64));
+    let owner = Owner {
+        uid: 1000,
+        gid: 1000,
+    };
+    let attach = |id: &String| Op::Attach {
+        id: id.clone(),
+        bytes: MIN_BYTES,
+        owner,
+        bytes_per_inode: None,
+    };
+    execute(&root, &attach(&from)).unwrap();
+    std::fs::write(root.join(&from).join("data").join("kept"), b"agent state").unwrap();
+    let adopt = Op::Adopt {
+        from: from.clone(),
+        to: to.clone(),
+    };
+    // Not while it is mounted.
+    assert_eq!(execute(&root, &adopt), Err(Refusal::Conflict));
+    execute(&root, &Op::Detach { id: from.clone() }).unwrap();
+    execute(&root, &adopt).unwrap();
+    execute(&root, &adopt).unwrap();
+    // Attached under its new id, as the native driver's launch does: the same data and owner.
+    execute(&root, &attach(&to)).unwrap();
+    let data = root.join(&to).join("data");
+    assert_eq!(std::fs::read(data.join("kept")).unwrap(), b"agent state");
+    let meta = std::fs::metadata(&data).unwrap();
+    assert_eq!((meta.uid(), meta.gid()), (1000, 1000));
+    assert!(!root.join(format!("{from}.img")).exists());
+    execute(&root, &Op::Delete { id: to }).unwrap();
+}
