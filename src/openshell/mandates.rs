@@ -57,7 +57,10 @@ pub fn binding(request: &LaunchRequest) -> Result<Option<trusted_rail_execution:
 }
 
 pub const NAME: &str = "attestx/authority-v2";
-const MAX_BODY: u64 = 256 * 1024;
+/// OpenShell's own maximum for a middleware's payload
+/// (`MAX_MIDDLEWARE_PAYLOAD_BYTES`); model requests with long histories need it.
+/// The gateway registration's `max_payload_bytes` sets the effective limit.
+const MAX_BODY: u64 = 4 * 1024 * 1024;
 
 /// No passthrough or audit-mode route may bypass the observed HTTP boundary.
 /// This stage must be last, so earlier middleware mutations are evaluated.
@@ -298,7 +301,10 @@ impl Server {
                     SupervisorMiddlewareServer::new(service.clone())
                         .max_decoding_message_size(1024 * 1024),
                 )
-                .add_service(HttpHooksServer::new(service).max_decoding_message_size(1024 * 1024))
+                .add_service(
+                    HttpHooksServer::new(service)
+                        .max_decoding_message_size(MAX_BODY as usize + 64 * 1024),
+                )
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), stop.cancelled())
                 .await;
             active.store(false, Ordering::Release);
@@ -515,6 +521,24 @@ fn platform_pass(hosts: &[String], typed: &Typed, scheme: &str, host: &str, port
         && hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
 }
 
+/// A platform pass decided from the head alone, so a large upload (a backup to
+/// object storage) needs no body: not to a model host, not to a model
+/// endpoint's path, and not a JSON body, which could be a model request on any
+/// host. Everything else reads the body first.
+fn head_pass(
+    hosts: &[String],
+    typed: &Typed,
+    target: (&str, &str, u32, &str),
+    content_type: Option<&str>,
+    model_host: bool,
+) -> bool {
+    let (scheme, host, port, path) = target;
+    platform_pass(hosts, typed, scheme, host, port)
+        && !model_host
+        && trusted_rail_enforce::toolcalls::Format::of(path).is_none()
+        && !content_type.is_some_and(|t| t.to_ascii_lowercase().contains("json"))
+}
+
 #[derive(Clone)]
 struct Middleware {
     driver: ManagedNativeDriver,
@@ -541,6 +565,67 @@ fn continued() -> HttpPreflightResult {
 }
 
 impl Middleware {
+    /// Whether the request passes at its head as a platform pass (recorded as
+    /// one). Any doubt reads the body and takes `authorize`.
+    fn pass_head(&self, sandbox: &str, head: &HttpRequestHookPreflight) -> bool {
+        let (Some(context), Some(request)) = (head.context.as_ref(), head.request.as_ref()) else {
+            return false;
+        };
+        let Some(target) = request.target.as_ref() else {
+            return false;
+        };
+        if context.sandbox_id != sandbox
+            || context.request_id.is_empty()
+            || head.phase != SupervisorMiddlewarePhase::PreCredentials as i32
+            || head.middleware_name != NAME
+            || head.config.as_ref().is_some_and(|c| !c.fields.is_empty())
+        {
+            return false;
+        }
+        let Ok((_, platform)) = self.driver.mandate_binding(sandbox) else {
+            return false;
+        };
+        let Ok(port) = u16::try_from(target.port) else {
+            return false;
+        };
+        let headers: Vec<_> = request
+            .headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.value.as_str()))
+            .collect();
+        let content_type = headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .map(|(_, v)| *v);
+        let typed = type_request(
+            &Observed {
+                method: &target.method,
+                scheme: &target.scheme,
+                host: &target.host,
+                port,
+                path: &target.path,
+                query: &target.query,
+                binary: context
+                    .originating_process
+                    .as_ref()
+                    .map_or("unknown", |p| p.binary.as_str()),
+                headers: &headers,
+                body: &[],
+            },
+            &self.adapters,
+        );
+        head_pass(
+            &platform,
+            &typed,
+            (&target.scheme, &target.host, target.port, &target.path),
+            content_type,
+            self.adapters.is_model_host(&target.host),
+        ) && self
+            .driver
+            .remember_mandate(sandbox, &context.request_id, None)
+            .is_ok()
+    }
+
     async fn authorize(
         &self,
         sandbox: &str,
@@ -686,7 +771,15 @@ impl HttpHooks for Middleware {
                         .iter()
                         .any(|m| m.reason == HttpBodyUnavailableReason::Bodyless as i32);
                 let receipt;
-                if bodyless {
+                if service.pass_head(&sandbox, &head) {
+                    receipt = None;
+                    sender
+                        .send(Ok(HttpRequestHookResult {
+                            result: Some(Wire::PreflightResult(continued())),
+                        }))
+                        .await
+                        .map_err(|_| Status::cancelled("closed"))?;
+                } else if bodyless {
                     receipt = service.authorize(&sandbox, &head, &[]).await?;
                     sender
                         .send(Ok(HttpRequestHookResult {
@@ -1201,6 +1294,68 @@ mod tests {
             );
         }
         assert!(!platform_pass(&[], &http, "https", "api.clawup.org", 443));
+    }
+
+    #[test]
+    fn a_platform_pass_skips_the_body_only_off_model_hosts_and_json() {
+        let http = Typed::Http(trusted_rail::action::Action {
+            operation: "http.request".into(),
+            resource: "https://bucket.example.com/backup.tar".into(),
+            parameters: json!({}),
+        });
+        let hosts = vec![
+            "bucket.example.com".to_string(),
+            "routerbase.com".to_string(),
+        ];
+        let upload = ("https", "bucket.example.com", 443, "/clawup/backup.tar");
+        assert!(head_pass(
+            &hosts,
+            &http,
+            upload,
+            Some("application/x-tar"),
+            false
+        ));
+        assert!(head_pass(&hosts, &http, upload, None, false));
+        // A model host, a model endpoint's path or a JSON body is read first.
+        let chat = ("https", "routerbase.com", 443, "/v1/chat/completions");
+        assert!(!head_pass(
+            &hosts,
+            &http,
+            chat,
+            Some("application/json"),
+            true
+        ));
+        assert!(!head_pass(
+            &hosts,
+            &http,
+            ("https", "routerbase.com", 443, "/v1/models"),
+            None,
+            true
+        ));
+        let gateway = ("https", "bucket.example.com", 443, "/v1/messages");
+        assert!(!head_pass(
+            &hosts,
+            &http,
+            gateway,
+            Some("text/plain"),
+            false
+        ));
+        assert!(!head_pass(
+            &hosts,
+            &http,
+            upload,
+            Some("Application/JSON; charset=utf-8"),
+            false
+        ));
+        // Not a platform host at all.
+        let other = ("https", "example.com", 443, "/upload");
+        assert!(!head_pass(
+            &hosts,
+            &http,
+            other,
+            Some("application/x-tar"),
+            false
+        ));
     }
 
     #[test]
