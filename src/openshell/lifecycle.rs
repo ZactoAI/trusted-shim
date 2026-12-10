@@ -627,7 +627,11 @@ impl ManagedNativeDriver {
 
     /// Resolve only the immutable sandbox ID authenticated by OpenShell's
     /// extension JWT. Display names and workload headers confer no authority.
-    pub(crate) fn mandate_binding(&self, sandbox: &str) -> Result<trusted_rail_execution::Binding> {
+    /// The sandbox's mandate binding and the platform hosts its launch named.
+    pub(crate) fn mandate_binding(
+        &self,
+        sandbox: &str,
+    ) -> Result<(trusted_rail_execution::Binding, Vec<String>)> {
         let connection = self.connection.lock().map_err(|_| Error::Unavailable)?;
         let record: Option<String> = db(connection
             .query_row(
@@ -646,20 +650,22 @@ impl ManagedNativeDriver {
         {
             return Err(Error::Ownership);
         }
-        record
-            .mandates
-            .ok_or(Error::Untrusted)?
+        let launch = record.mandates.ok_or(Error::Untrusted)?;
+        let hosts = launch.platform_hosts().to_vec();
+        let binding = launch
             .bind(record.execution)
-            .map_err(|_| Error::InvalidContract)
+            .map_err(|_| Error::InvalidContract)?;
+        Ok((binding, hosts))
     }
 
+    /// `None` records a request passed to a platform host without the Authority.
     pub(crate) fn remember_mandate(
         &self,
         sandbox: &str,
         request: &str,
-        receipt: &trusted_rail_execution::Receipt,
+        receipt: Option<&trusted_rail_execution::Receipt>,
     ) -> Result<()> {
-        let body = serde_json::to_string(receipt).map_err(|_| Error::InvalidContract)?;
+        let body = serde_json::to_string(&receipt).map_err(|_| Error::InvalidContract)?;
         let connection = self.connection.lock().map_err(|_| Error::Unavailable)?;
         db(connection.execute(
             "INSERT INTO mandate_receipts VALUES(?1,?2,?3)",
@@ -672,7 +678,7 @@ impl ManagedNativeDriver {
         &self,
         sandbox: &str,
         request: &str,
-    ) -> Result<trusted_rail_execution::Receipt> {
+    ) -> Result<Option<trusted_rail_execution::Receipt>> {
         let connection = self.connection.lock().map_err(|_| Error::Unavailable)?;
         let body: Option<String> = db(connection
             .query_row(

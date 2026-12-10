@@ -173,6 +173,9 @@ fn required_extensions_cannot_be_dropped_or_downgraded() {
         serde_json::json!({"names":["budget","budget"]}),
         serde_json::json!({"owner":"other/user"}),
         serde_json::json!({"extra":"unrecognized"}),
+        serde_json::json!({"platform_hosts":["*.clawup.org"]}),
+        serde_json::json!({"platform_hosts":["api.clawup.org:443"]}),
+        serde_json::json!({"platform_hosts":["api.clawup.org","api.clawup.org"]}),
     ] {
         let mut binding = serde_json::json!({"issuer":"clawup","owner":"owner","agent":"agent","names":["budget"]});
         binding
@@ -182,6 +185,15 @@ fn required_extensions_cannot_be_dropped_or_downgraded() {
         launch.extensions.insert("mandate-v2".into(), binding);
         assert!(trusted_shim::access::validate(&launch).is_err());
     }
+    launch.extensions.insert(
+        "mandate-v2".into(),
+        serde_json::json!({"issuer":"clawup","owner":"owner","agent":"agent","names":["budget"],
+            "platform_hosts":["api.clawup.org","routerbase.com"]}),
+    );
+    let bound = trusted_shim::openshell::mandates::binding(&launch)
+        .unwrap()
+        .unwrap();
+    assert_eq!(bound.platform_hosts(), ["api.clawup.org", "routerbase.com"]);
     for invalid in [
         serde_json::json!(null),
         serde_json::json!([]),
