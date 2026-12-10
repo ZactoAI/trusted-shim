@@ -505,6 +505,16 @@ impl SupervisorMiddleware for Manifest {
 }
 const ON_THE_NODE: &str = "requests are authorized by the middleware on the sandbox's node";
 
+/// A plain HTTPS request (`Typed::Http`: not money, not refused) to one of
+/// the agent's platform hosts passes without the Authority. Money and refused
+/// requests to the same hosts still take their own paths.
+fn platform_pass(hosts: &[String], typed: &Typed, scheme: &str, host: &str, port: u32) -> bool {
+    matches!(typed, Typed::Http(_))
+        && scheme.eq_ignore_ascii_case("https")
+        && port == 443
+        && hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
 #[derive(Clone)]
 struct Middleware {
     driver: ManagedNativeDriver,
@@ -536,7 +546,7 @@ impl Middleware {
         sandbox: &str,
         head: &HttpRequestHookPreflight,
         body: &[u8],
-    ) -> std::result::Result<Receipt, Status> {
+    ) -> std::result::Result<Option<Receipt>, Status> {
         let fail = || Status::permission_denied("mandate execution refused");
         let context = head.context.as_ref().ok_or_else(fail)?;
         if context.sandbox_id != sandbox
@@ -548,7 +558,7 @@ impl Middleware {
         {
             return Err(fail());
         }
-        let binding = self.driver.mandate_binding(sandbox).map_err(|_| fail())?;
+        let (binding, platform) = self.driver.mandate_binding(sandbox).map_err(|_| fail())?;
         let request = head.request.as_ref().ok_or_else(fail)?;
         let target = request.target.as_ref().ok_or_else(fail)?;
         let binary = context
@@ -560,7 +570,7 @@ impl Middleware {
             .iter()
             .map(|h| (h.name.as_str(), h.value.as_str()))
             .collect();
-        let action = match type_request(
+        let typed = type_request(
             &Observed {
                 method: &target.method,
                 scheme: &target.scheme,
@@ -573,7 +583,14 @@ impl Middleware {
                 body,
             },
             &self.adapters,
-        ) {
+        );
+        if platform_pass(&platform, &typed, &target.scheme, &target.host, target.port) {
+            self.driver
+                .remember_mandate(sandbox, &context.request_id, None)
+                .map_err(|_| fail())?;
+            return Ok(None);
+        }
+        let action = match typed {
             Typed::Money(action) | Typed::Http(action) => action,
             Typed::Refused(_) => return Err(fail()),
         };
@@ -597,9 +614,9 @@ impl Middleware {
         };
         let receipt = permit.receipt();
         self.driver
-            .remember_mandate(sandbox, &context.request_id, &receipt)
+            .remember_mandate(sandbox, &context.request_id, Some(&receipt))
             .map_err(|_| fail())?;
-        Ok(receipt)
+        Ok(Some(receipt))
     }
 }
 
@@ -743,7 +760,9 @@ impl HttpHooks for Middleware {
                 }) = events.message().await?
                 {
                     if end.reason != MiddlewareSessionEndReason::Normal as i32 {
-                        let _ = service.client.observed(receipt, Err(())).await;
+                        if let Some(receipt) = receipt {
+                            let _ = service.client.observed(receipt, Err(())).await;
+                        }
                     }
                 }
                 Ok::<(), Status>(())
@@ -802,7 +821,10 @@ impl HttpHooks for Middleware {
                     .driver
                     .mandate_receipt(&sandbox, &context.request_id)
                     .map_err(|_| Status::permission_denied("request not dispatched"))?;
-                service.client.observed(receipt,Ok(json!({"http_status":response.status_code,"evidence":"observed_response"}))).await.map_err(|_|Status::unavailable("outcome not recorded"))?;
+                // A platform pass asked nothing, so it has no outcome to record.
+                if let Some(receipt) = receipt {
+                    service.client.observed(receipt,Ok(json!({"http_status":response.status_code,"evidence":"observed_response"}))).await.map_err(|_|Status::unavailable("outcome not recorded"))?;
+                }
                 Ok::<(), Status>(())
             };
             let result = if matches!(
@@ -1136,6 +1158,49 @@ mod tests {
             .into_inner();
         assert_eq!(manifest.name, NAME);
         stop.cancel();
+    }
+
+    #[test]
+    fn only_plain_https_to_an_exact_platform_host_skips_the_authority() {
+        let action = || trusted_rail::action::Action {
+            operation: "http.request".into(),
+            resource: "https://api.clawup.org/".into(),
+            parameters: json!({}),
+        };
+        let hosts = vec!["api.clawup.org".to_string(), "routerbase.com".to_string()];
+        let http = Typed::Http(action());
+        assert!(platform_pass(&hosts, &http, "https", "api.clawup.org", 443));
+        assert!(platform_pass(&hosts, &http, "HTTPS", "RouterBase.com", 443));
+        // Money and refused requests to a platform host take their own paths.
+        assert!(!platform_pass(
+            &hosts,
+            &Typed::Money(action()),
+            "https",
+            "api.clawup.org",
+            443
+        ));
+        assert!(!platform_pass(
+            &hosts,
+            &Typed::Refused("mcp".into()),
+            "https",
+            "api.clawup.org",
+            443
+        ));
+        // Exact hosts only, HTTPS on 443 only, and nothing without a list.
+        for (scheme, host, port) in [
+            ("https", "sub.api.clawup.org", 443),
+            ("https", "clawup.org", 443),
+            ("https", "api.clawup.org.evil.com", 443),
+            ("https", "example.com", 443),
+            ("http", "api.clawup.org", 80),
+            ("https", "api.clawup.org", 8443),
+        ] {
+            assert!(
+                !platform_pass(&hosts, &http, scheme, host, port),
+                "{host}:{port}"
+            );
+        }
+        assert!(!platform_pass(&[], &http, "https", "api.clawup.org", 443));
     }
 
     #[test]
