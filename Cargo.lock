@@ -7823,6 +7823,8 @@ dependencies = [
  "tonic-prost",
  "tonic-prost-build",
  "tower",
+ "tracing",
+ "tracing-subscriber",
  "trusted-attestation-types",
  "trusted-contracts",
  "trusted-data-router",

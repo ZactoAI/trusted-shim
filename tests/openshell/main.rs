@@ -1627,6 +1627,54 @@ async fn reservations_survive_restart_and_cancel_without_native_or_ledger_access
 }
 
 #[tokio::test]
+async fn a_refused_provision_says_why_on_its_reservation_until_one_succeeds() {
+    use trusted_shim::openshell_lifecycle::{LaunchStep, ProvisioningPhase};
+    let h = Harness::new().await;
+    let (r, s, p) = fixture();
+    assert!(h
+        .driver()
+        .reserve(&r.execution)
+        .await
+        .unwrap()
+        .last_error
+        .is_none());
+    let bytes = s.encode_to_vec();
+    let native = || NativeCreate::decode(&bytes, &r, &p).unwrap();
+    let (a, g) = authorization(&r, &native(), "refused");
+    let mut unsupported = r.clone();
+    unsupported.trust.policy_proof = trusted_shim::proof::ProofRequirement::Required;
+    assert!(h
+        .driver()
+        .launch(&unsupported, native(), &a, &g, h.ledger.as_ref())
+        .await
+        .is_err());
+    let status = h.driver().reserve(&r.execution).await.unwrap();
+    assert_eq!(status.phase, ProvisioningPhase::Reserved);
+    let refusal = status.last_error.expect("the refusal is kept");
+    assert_eq!(
+        (refusal.step, refusal.error.as_str()),
+        (LaunchStep::Trust, "Unsupported")
+    );
+    assert!(refusal.at > 0);
+    let wire = serde_json::to_value(h.driver().inspect(&r.execution).await.unwrap()).unwrap();
+    assert_eq!(wire["last_error"]["step"], "trust");
+    let launched = h
+        .driver()
+        .launch(&r, native(), &a, &g, h.ledger.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(launched.phase, ProvisioningPhase::Created);
+    assert!(launched.last_error.is_none());
+    assert!(h
+        .driver()
+        .inspect(&r.execution)
+        .await
+        .unwrap()
+        .last_error
+        .is_none());
+}
+
+#[tokio::test]
 async fn reserved_allocation_is_created_once_under_concurrent_replay() {
     let h = Harness::new().await;
     let (r, s, p) = fixture();

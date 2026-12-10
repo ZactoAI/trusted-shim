@@ -462,36 +462,45 @@ impl Daemon {
             }
             Command::Allocate { execution, driver } => {
                 let _creation = self.creations.lock().await;
-                if !matches!(driver, DriverKind::LegacyOpenShell) {
-                    self.runtime(driver)?;
-                }
-                self.unclaimed_local(&execution)?;
-                serde_json::to_value(
+                let reserved = async {
+                    if !matches!(driver, DriverKind::LegacyOpenShell) {
+                        self.runtime(driver)?;
+                    }
+                    self.unclaimed_local(&execution)?;
                     self.openshell
                         .as_ref()
                         .ok_or(Error::Unsupported)?
                         .driver
                         .reserve(&execution)
-                        .await?,
-                )
-                .map_err(|_| Error::InvalidContract)
+                        .await
+                }
+                .await;
+                logged("allocate", &execution, reserved.as_ref().map(|s| s.phase));
+                serde_json::to_value(reserved?).map_err(|_| Error::InvalidContract)
             }
             Command::Provision { payload } => {
                 let _creation = self.creations.lock().await;
-                self.unclaimed_local(&payload.request.execution)?;
-                if payload.request.driver != "openshell" {
-                    let driver = serde_json::from_value(json!(payload.request.driver))
-                        .map_err(|_| Error::Unsupported)?;
-                    self.runtime(driver)?;
-                }
-                serde_json::to_value(
+                let execution = payload.request.execution.clone();
+                let provisioned = async {
+                    self.unclaimed_local(&payload.request.execution)?;
+                    if payload.request.driver != "openshell" {
+                        let driver = serde_json::from_value(json!(payload.request.driver))
+                            .map_err(|_| Error::Unsupported)?;
+                        self.runtime(driver)?;
+                    }
                     self.openshell
                         .as_ref()
                         .ok_or(Error::Unsupported)?
                         .provision(*payload, self.tee.as_ref().map(|tee| tee.gate()))
-                        .await?,
-                )
-                .map_err(|_| Error::InvalidContract)
+                        .await
+                }
+                .await;
+                logged(
+                    "provision",
+                    &execution,
+                    provisioned.as_ref().map(|s| s.phase),
+                );
+                serde_json::to_value(provisioned?).map_err(|_| Error::InvalidContract)
             }
             Command::Inspect { execution, driver } => {
                 match self.lifecycle_driver(&execution, driver)? {
@@ -859,4 +868,31 @@ pub async fn serve_configured(
     }
     drop(lock);
     Ok(())
+}
+
+/// One line per allocation request, without its payload. A provision refused
+/// in the OpenShell driver also logs the step that refused it.
+fn logged(
+    command: &str,
+    execution: &ExecutionIdentity,
+    outcome: std::result::Result<crate::openshell_lifecycle::ProvisioningPhase, &Error>,
+) {
+    match outcome {
+        Ok(phase) => tracing::info!(
+            namespace = %execution.namespace,
+            workload = %execution.workload,
+            allocation = %execution.allocation_id,
+            generation = execution.generation,
+            ?phase,
+            "{command}"
+        ),
+        Err(error) => tracing::warn!(
+            namespace = %execution.namespace,
+            workload = %execution.workload,
+            allocation = %execution.allocation_id,
+            generation = execution.generation,
+            error = ?error,
+            "{command} refused"
+        ),
+    }
 }
