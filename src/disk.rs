@@ -1,7 +1,7 @@
 //! Image-file disks: a container's writable storage with a hard size. Each
 //! disk is a sparse ext4 image, loop-mounted on the host and bound into the
-//! container, so writes stop at its size with ENOSPC and never fill the
-//! host's disk. Docker's own volume driver cannot loop-mount, and the shim
+//! container (or, for a native sandbox, mounted again from its loop device), so
+//! writes stop at its size with ENOSPC and never fill the host's disk. Docker's own volume driver cannot loop-mount, and the shim
 //! does not run as root, so a root helper with a fixed set of operations,
 //! `trusted-shim-disk`, owns the images and their mounts; the shim runs it
 //! through `sudo -n`.
