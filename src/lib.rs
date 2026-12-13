@@ -58,4 +58,15 @@ pub enum Error {
     Unavailable,
     #[error("attestation, policy or proof verification rejected")]
     Untrusted,
+    /// The runtime driver refused a launch, with its reason.
+    #[error("runtime driver refused: {0}")]
+    Refused(String),
+}
+
+impl Error {
+    /// A driver's refusal, its reason kept to a bounded length.
+    pub(crate) fn refused(status: &tonic::Status) -> Self {
+        let reason = format!("{:?}: {}", status.code(), status.message());
+        Error::Refused(reason.chars().take(512).collect())
+    }
 }

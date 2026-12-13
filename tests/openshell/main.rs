@@ -2230,6 +2230,8 @@ fn a_policy_bound_disk_is_a_volume_of_its_mounted_directory_owned_by_the_policys
             && !json.contains("bind")
             && json.contains("fleet-disk-")
             && json.contains("/home/agent")
+            // Only the disk's data directory, never its filesystem's root.
+            && json.contains("subpath")
     );
     // Another allocation's disk is another volume, and a volume the launch doesn't
     // ask for is refused.

@@ -166,6 +166,8 @@ pub(crate) fn driver_config(request: &LaunchRequest) -> Result<Option<Struct>> {
                         ("type".to_owned(), string("volume")),
                         ("source".to_owned(), string(disk_volume_name(&id))),
                         ("target".to_owned(), string(disk.target.clone())),
+                        // Only the disk's data directory, never its filesystem's root.
+                        ("subpath".to_owned(), string(crate::disk::DATA.to_owned())),
                         (
                             "read_only".to_owned(),
                             Value {
@@ -306,30 +308,32 @@ async fn create(name: &str, labels: &BTreeMap<String, String>, opts: &[String]) 
     docker(&args).await.map(drop)
 }
 
-/// The local volume's options that back a disk's volume with its mount directory.
-fn disk_options(id: &str) -> BTreeMap<String, String> {
+/// The local volume's options that mount a disk's own filesystem from its loop
+/// device, with the helper's flags. Not a bind of a host directory, which the
+/// Docker driver refuses without `enable_bind_mounts`: that would also admit any
+/// host path. Both mounts are one filesystem, so the disk's size still bounds it.
+fn disk_options(device: &str) -> BTreeMap<String, String> {
     BTreeMap::from([
-        ("type".to_owned(), "none".to_owned()),
-        ("o".to_owned(), "bind".to_owned()),
-        (
-            "device".to_owned(),
-            crate::disk::source(id).to_string_lossy().into_owned(),
-        ),
+        ("type".to_owned(), "ext4".to_owned()),
+        ("o".to_owned(), "discard,nodev,nosuid".to_owned()),
+        ("device".to_owned(), device.to_owned()),
     ])
 }
 
 /// Whether a held volume is exactly the disk's: a local volume with these labels,
-/// backed by the disk's mount directory and nothing else.
-fn is_disk_volume(volume: &Volume, labels: &BTreeMap<String, String>, id: &str) -> bool {
+/// mounting the disk's loop device and nothing else.
+fn is_disk_volume(volume: &Volume, labels: &BTreeMap<String, String>, device: &str) -> bool {
     volume.driver == "local"
         && volume.labels.as_ref() == Some(labels)
-        && volume.options.as_ref() == Some(&disk_options(id))
+        && volume.options.as_ref() == Some(&disk_options(device))
 }
 
 /// Provision each disk's volume once the helper has mounted the disk: a local
-/// volume backed by its mount directory, with the labels the node's admission
-/// policy requires, which upstream admits where it refuses every host bind. An
-/// existing volume of that name is used only if it is exactly the disk's.
+/// volume of its loop device, with the labels the node's admission policy
+/// requires. An existing volume of that name is used only if it is exactly the
+/// disk's. One with the disk's labels and other options is this disk's from
+/// before, such as one naming its loop device before a reboot: it is replaced,
+/// which Docker refuses while a container uses it.
 pub(crate) async fn ensure_disk_volumes(
     namespace: &str,
     disks: &[crate::disk::Attached],
@@ -341,20 +345,24 @@ pub(crate) async fn ensure_disk_volumes(
     let (_, _, mut labels) = labels(namespace, admission_policy)?;
     labels.insert("trusted-shim.openshell/disk".into(), "v1".into());
     for disk in disks {
-        if !crate::disk::is_mounted(&disk.id) {
-            return Err(Error::Unavailable);
-        }
+        let device = crate::disk::device(&disk.id).ok_or(Error::Unavailable)?;
         let name = disk_volume_name(&disk.id);
-        if inspect(&name).await?.is_none() {
-            let opts: Vec<String> = disk_options(&disk.id)
-                .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .collect();
-            create(&name, &labels, &opts).await?;
+        match inspect(&name).await? {
+            Some(held) if is_disk_volume(&held, &labels, &device) => continue,
+            Some(held) if held.driver == "local" && held.labels.as_ref() == Some(&labels) => {
+                docker(&["volume", "rm", &name]).await?;
+            }
+            Some(_) => return Err(Error::Untrusted),
+            None => {}
         }
+        let opts: Vec<String> = disk_options(&device)
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect();
+        create(&name, &labels, &opts).await?;
         // Verify what the daemon holds, including after a concurrent create.
         let volume = inspect(&name).await?.ok_or(Error::Unavailable)?;
-        if !is_disk_volume(&volume, &labels, &disk.id) {
+        if !is_disk_volume(&volume, &labels, &device) {
             return Err(Error::Untrusted);
         }
     }
@@ -416,25 +424,46 @@ mod tests {
 
     #[test]
     fn a_disk_volume_is_used_only_if_its_labels_and_device_are_the_disks() {
-        let id = "ab".repeat(32);
+        let device = "/dev/loop3";
         let labels = BTreeMap::from([("openshell.ai/workspace".to_owned(), "w".to_owned())]);
-        let volume = |labels: &BTreeMap<String, String>, id: &str| Volume {
+        let volume = |labels: &BTreeMap<String, String>, device: &str| Volume {
             driver: "local".into(),
             labels: Some(labels.clone()),
-            options: Some(disk_options(id)),
+            options: Some(disk_options(device)),
         };
-        assert!(is_disk_volume(&volume(&labels, &id), &labels, &id));
+        assert!(is_disk_volume(&volume(&labels, device), &labels, device));
         let mut other = labels.clone();
         other.insert("openshell.ai/workspace".into(), "x".into());
-        assert!(!is_disk_volume(&volume(&other, &id), &labels, &id));
+        assert!(!is_disk_volume(&volume(&other, device), &labels, device));
+        // Its loop device before a reboot.
         assert!(!is_disk_volume(
-            &volume(&labels, &"cd".repeat(32)),
+            &volume(&labels, "/dev/loop4"),
             &labels,
-            &id
+            device
         ));
-        let mut plain = volume(&labels, &id);
+        let mut plain = volume(&labels, device);
         plain.options = None;
-        assert!(!is_disk_volume(&plain, &labels, &id));
+        assert!(!is_disk_volume(&plain, &labels, device));
+    }
+
+    /// The Docker driver refuses a bind-backed volume without `enable_bind_mounts`
+    /// (#60): a local volume whose `o` names `bind` or `rbind`.
+    #[test]
+    fn disk_volume_not_bind_backed() {
+        let options = disk_options("/dev/loop3");
+        let o = options.get("o").map(String::as_str).unwrap_or_default();
+        assert!(
+            !o.split(',')
+                .any(|o| o.trim().eq_ignore_ascii_case("bind")
+                    || o.trim().eq_ignore_ascii_case("rbind")),
+            "{o}"
+        );
+        assert_eq!(options.get("type").map(String::as_str), Some("ext4"));
+        // The helper's own flags: no devices, no set-id programs.
+        assert!(
+            o.split(',').any(|o| o == "nodev") && o.split(',').any(|o| o == "nosuid"),
+            "{o}"
+        );
     }
 
     #[tokio::test]

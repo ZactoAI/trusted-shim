@@ -16,7 +16,7 @@ rev=$(awk '
 src=$(mktemp -d)
 trap 'rm -rf "$src"' EXIT
 git -C "$src" init -q
-git -C "$src" fetch -q --depth 1 https://github.com/attestx/trusted-data-router "$rev"
+git -C "$src" fetch -q --depth 1 https://github.com/ZactoAI/trusted-data-router "$rev"
 git -C "$src" checkout -q --detach FETCH_HEAD
 [[ $(git -C "$src" rev-parse HEAD) == "$rev" ]]
 # go.mod is authoritative for the toolchain; setup-go defaults to GOTOOLCHAIN=local.

@@ -111,7 +111,7 @@ uses only what a node advertises.
 | `runtime-resume-tee-v1` | `resume` for TEE runtimes, behind a fresh admission |
 | `openshell-provisioning-v1`, `openshell-allocation-v1` | A native OpenShell endpoint is configured |
 | `openshell-attachments-v1` | Native GPUs and durable volumes |
-| `openshell-disks-v1` | A policy-bound launch's top-level `disks`, bound into its native sandbox. Offered with `openshell-attachments-v1` on a node whose disk helper passes its check |
+| `openshell-disks-v1` | A policy-bound launch's top-level `disks`, mounted in its native sandbox. Offered with `openshell-attachments-v1` on a node whose disk helper passes its check |
 | `openshell-disk-adoption-v1` | `adopt_disks`: a deleted Docker allocation's disks move to its policy-bound launch. Offered with `openshell-disks-v1` where the Docker driver has disks too |
 | `runtime-disks-tee-v1` | `driver_options.disks` on the TEE driver, attached inside the confidential VM |
 | `openshell-local-services-v1`, `openshell-service-health-v1`, `openshell-tcp-services-v1`, `openshell-ingress-v1` | Native services, their health, TCP services and restricted ingress |
@@ -119,7 +119,9 @@ uses only what a node advertises.
 ## Disks
 
 A disk is a sparse ext4 image under `/var/lib/trusted-shim/disks`, loop-mounted
-and bound into the container, so its writes stop at its size. The shim runs as
+on the host, so its writes stop at its size. The Docker driver binds its data
+directory into the container; a native sandbox gets it as a volume of the disk's
+own filesystem. The shim runs as
 an ordinary user, so a root helper with a few fixed operations owns the images
 and mounts. Install it root-owned, let the shim's user run it through sudo, and
 name it in the daemon's `--options`:
@@ -143,12 +145,16 @@ disks in the request's top-level `disks` rather than in `driver_options`. Its
 policy's `process.run_as_user` and `run_as_group` must be numeric and not root:
 they own the disk, and the native driver runs the sandbox as them. The shim
 mounts each disk before the native create and gives it to the native driver as
-a local volume backed by the disk's mount directory (`fleet-disk-<disk id>`),
-with the labels the node's resource admission requires, so the driver admits it
-as it admits the launch's durable volumes and needs no host binds. The shim
+a local volume of the disk's ext4 filesystem on its loop device
+(`fleet-disk-<disk id>`, mounted `discard,nodev,nosuid`), with the labels the
+node's resource admission requires. The sandbox mounts only its data directory
+(`subpath`). The driver admits it as it admits the launch's durable volumes: it
+is no host bind, so the driver needs no `enable_bind_mounts`, which would admit
+any host path. Both mounts are one filesystem, so the disk's size bounds both. The shim
 checks the sandbox's `driver_config` exactly as it checks the launch's volumes,
 and uses an existing volume of that name only if its labels and device are the
-disk's. Deleting the allocation detaches its disks; `delete_disks` deletes each
+disk's; one with the disk's labels and another device, such as its loop device
+before a reboot, is replaced while no container uses it. Deleting the allocation detaches its disks; `delete_disks` deletes each
 disk's volume, then the disk.
 
 ## Documentation

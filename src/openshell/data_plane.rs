@@ -88,7 +88,11 @@ pub(crate) async fn serve(
         // Ownership/tombstone/configuration failures require reconciliation.
         if matches!(
             result,
-            Err(Error::Ownership | Error::Unsupported | Error::InvalidContract | Error::Untrusted)
+            Err(Error::Ownership
+                | Error::Unsupported
+                | Error::InvalidContract
+                | Error::Untrusted
+                | Error::Refused(_))
         ) {
             return result;
         }

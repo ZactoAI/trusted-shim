@@ -328,7 +328,7 @@ impl NativeDriver {
                 sandbox: Some(approved.sandbox.clone()),
             })
             .await
-            .map_err(|_| Error::Untrusted)?;
+            .map_err(|status| Error::refused(&status))?;
         Ok(NativeDispatch { client, approved })
     }
 
@@ -361,7 +361,7 @@ impl NativeDriver {
                 sandbox: Some(approved.sandbox.clone()),
             })
             .await
-            .map_err(|_| Error::Untrusted)?;
+            .map_err(|status| Error::refused(&status))?;
         Ok(())
     }
 

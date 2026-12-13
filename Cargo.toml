@@ -31,7 +31,7 @@ tonic = { version = "0.14", features = ["channel", "tls-ring", "tls-native-roots
 prost = "0.14"
 prost-types = "0.14"
 tonic-prost = "0.14"
-zkm-verifier = { git = "https://github.com/ProjectZKM/Ziren", rev = "c9988a098d92bc55a85ca9307c470d1f97be3337", optional = true }
+zkm-verifier = { git = "https://github.com/ProjectZKM/Ziren", branch = "main", optional = true }
 trusted-contracts = { git = "https://github.com/ZactoAI/trusted-data-router", branch = "main" }
 trusted-data-router = { git = "https://github.com/ZactoAI/trusted-data-router", branch = "main" }
 trusted-rail = { git = "https://github.com/ZactoAI/trusted-rail", branch = "main" }
