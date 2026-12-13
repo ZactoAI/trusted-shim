@@ -21,14 +21,14 @@ action:  preflight evaluation -> durable receipt job + grant -> dispatch
 - **Fleet** owns placement, retries and confirmed release of resources.
 - **Shim** owns one machine's authorized executions, their state and their
   outbound connections.
-- **[trusted-rail](https://github.com/attestx/trusted-rail)** evaluates policy
+- **[trusted-rail](https://github.com/ZactoAI/trusted-rail)** evaluates policy
   with a pinned Regorus engine; the same engine runs inside its Ziren guest.
 - **The remote proof network** generates proofs; shim checks them with Ziren's
   upstream verifier. Shim never starts a local prover.
 
 ## Running it
 
-The image workflow publishes `ghcr.io/attestx/trusted-shim:sha-<full-commit>`
+The image workflow publishes `ghcr.io/ZactoAI/trusted-shim:sha-<full-commit>`
 (and version tags for `v*`) with two executables:
 
 - `trusted-shim-runtime`, the node service.
@@ -193,10 +193,10 @@ Mandate enforcement is opt-in per workload: only a launch with an explicit
 `extensions["mandate-v2"]` binding requires it. Unbound workloads, including ethproof, GOAT and
 film, need no Mandate credentials, service availability or network calls. Their
 existing runtime access, attestation and proof requirements still apply. A native
-policy must not attach `attestx/authority-v2` to an unbound workload; this mismatch
+policy must not attach `ZactoAI/authority-v2` to an unbound workload; this mismatch
 is rejected before launch. Workload names do not enable or bypass enforcement.
 
-`openshell.extensions["mandate-v2"]` makes `attestx/authority-v2` available on a node; it does not
+`openshell.extensions["mandate-v2"]` makes `ZactoAI/authority-v2` available on a node; it does not
 register workloads or change their policies. Omitting it leaves the Mandate
 client and server uninitialized. It requires an operator
 configured Authority URL and private token file, the Authority's pinned key set,
@@ -213,7 +213,7 @@ sufficient request timeout (up to 30 seconds).
 
 A gateway on another host than its nodes, such as Fleet's embedded gateway,
 still describes every registered middleware when it starts. Register
-`attestx/authority-v2` at a loopback `grpc_endpoint` (`https://127.0.0.1:PORT`;
+`ZactoAI/authority-v2` at a loopback `grpc_endpoint` (`https://127.0.0.1:PORT`;
 one CA, and on every node the same port and a certificate for IP `127.0.0.1`),
 so each supervisor reaches the middleware on its own node. Beside the gateway,
 `Server::manifest` serves that address from a `ManifestConfig` (`listen`,

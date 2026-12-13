@@ -7678,7 +7678,15 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "trusted-contracts",
+ "trusted-contracts 0.1.0 (git+https://github.com/ZactoAI/trusted-data-router?branch=main)",
+]
+
+[[package]]
+name = "trusted-contracts"
+version = "0.1.0"
+source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#fb35f83c71b7bfba852a9b74e3078c4b23e443cb"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
@@ -7692,18 +7700,29 @@ dependencies = [
 [[package]]
 name = "trusted-data-router"
 version = "0.1.0"
+source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#fb35f83c71b7bfba852a9b74e3078c4b23e443cb"
+dependencies = [
+ "async-trait",
+ "serde",
+ "thiserror 2.0.21",
+ "trusted-contracts 0.1.0 (git+https://github.com/ZactoAI/trusted-data-router?branch=main)",
+]
+
+[[package]]
+name = "trusted-data-router"
+version = "0.1.0"
 source = "git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7#5aa93d4be778cf84714954c6d9f28631524610f7"
 dependencies = [
  "async-trait",
  "serde",
  "thiserror 2.0.21",
- "trusted-contracts",
+ "trusted-contracts 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7)",
 ]
 
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "async-trait",
  "hex",
@@ -7712,13 +7731,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "trusted-contracts",
+ "trusted-contracts 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7)",
 ]
 
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -7737,7 +7756,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
@@ -7749,14 +7768,14 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "trusted-contracts",
+ "trusted-contracts 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7)",
  "trusted-rail",
 ]
 
 [[package]]
 name = "trusted-router-transport"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
+source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#fb35f83c71b7bfba852a9b74e3078c4b23e443cb"
 dependencies = [
  "async-trait",
  "axum",
@@ -7779,8 +7798,8 @@ dependencies = [
  "tokio-tungstenite",
  "tokio-util",
  "tower-http",
- "trusted-contracts",
- "trusted-data-router",
+ "trusted-contracts 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7)",
+ "trusted-data-router 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7)",
  "yamux",
 ]
 
@@ -7830,8 +7849,8 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "trusted-attestation-types",
- "trusted-contracts",
- "trusted-data-router",
+ "trusted-contracts 0.1.0 (git+https://github.com/ZactoAI/trusted-data-router?branch=main)",
+ "trusted-data-router 0.1.0 (git+https://github.com/ZactoAI/trusted-data-router?branch=main)",
  "trusted-rail",
  "trusted-rail-enforce",
  "trusted-rail-execution",

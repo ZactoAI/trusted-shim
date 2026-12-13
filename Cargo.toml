@@ -32,11 +32,11 @@ prost = "0.14"
 prost-types = "0.14"
 tonic-prost = "0.14"
 zkm-verifier = { git = "https://github.com/ProjectZKM/Ziren", branch = "main", optional = true }
-trusted-contracts = { git = "https://github.com/attestx/trusted-data-router", rev = "5aa93d4be778cf84714954c6d9f28631524610f7" }
-trusted-data-router = { git = "https://github.com/attestx/trusted-data-router", rev = "5aa93d4be778cf84714954c6d9f28631524610f7" }
-trusted-rail = { git = "https://github.com/attestx/trusted-rail", branch = "main" }
-trusted-rail-execution = { git = "https://github.com/attestx/trusted-rail", branch = "main" }
-trusted-rail-enforce = { git = "https://github.com/attestx/trusted-rail", branch = "main" }
+trusted-contracts = { git = "https://github.com/ZactoAI/trusted-data-router", branch = "main" }
+trusted-data-router = { git = "https://github.com/ZactoAI/trusted-data-router", branch = "main" }
+trusted-rail = { git = "https://github.com/ZactoAI/trusted-rail", branch = "main" }
+trusted-rail-execution = { git = "https://github.com/ZactoAI/trusted-rail", branch = "main" }
+trusted-rail-enforce = { git = "https://github.com/ZactoAI/trusted-rail", branch = "main" }
 ed25519-dalek = "2"
 tokio-stream = { version = "0.1", features = ["net"] }
 
@@ -46,7 +46,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
 # The provider a TLS server here installs when none is (see `transport`).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
-trusted-router-transport = { git = "https://github.com/attestx/trusted-data-router", rev = "9ca1dd7bb2292deb9eedad219c2ea72568b85fbd" }
+trusted-router-transport = { git = "https://github.com/ZactoAI/trusted-data-router", branch = "main" }
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 axum = "0.8"
