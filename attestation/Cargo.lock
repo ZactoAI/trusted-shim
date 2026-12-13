@@ -2405,7 +2405,7 @@ dependencies = [
 [[package]]
 name = "trusted-contracts"
 version = "0.1.0"
-source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#fb35f83c71b7bfba852a9b74e3078c4b23e443cb"
+source = "git+https://github.com/ZactoAI/trusted-data-router?branch=main#3a382d3d4607112a1b4ea94e19fac8d1df0c335f"
 dependencies = [
  "serde",
 ]
