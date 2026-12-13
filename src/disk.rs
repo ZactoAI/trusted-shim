@@ -129,14 +129,14 @@ pub(crate) fn source(id: &str) -> PathBuf {
     paths(Path::new(ROOT), id).data
 }
 
-/// Whether the helper has disk `id` mounted now.
-pub(crate) fn is_mounted(id: &str) -> bool {
+/// The data directory's name within a disk's filesystem.
+pub(crate) const DATA: &str = "data";
+
+/// The device the helper has disk `id` mounted from now: its loop device.
+pub(crate) fn device(id: &str) -> Option<String> {
     let p = paths(Path::new(ROOT), id);
-    std::fs::read_to_string("/proc/self/mountinfo").is_ok_and(|info| {
-        p.mountpoint
-            .to_str()
-            .is_some_and(|m| mounted(&info, m).is_some())
-    })
+    let info = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    mounted(&info, p.mountpoint.to_str()?)
 }
 
 /// The numeric owner of a disk's data directory, from the launch's `user`.
@@ -374,7 +374,7 @@ fn paths(root: &Path, id: &str) -> Paths {
         image: root.join(format!("{id}.img")),
         partial: root.join(format!("{id}.img.partial")),
         seed: root.join(format!("{id}.seed")),
-        data: mountpoint.join("data"),
+        data: mountpoint.join(DATA),
         mountpoint,
         lock: root.join(format!("{id}.lock")),
     }
