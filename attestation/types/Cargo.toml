@@ -10,4 +10,4 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 hex = "0.4"
-trusted-contracts = { git = "https://github.com/ZactoAI/trusted-data-router", rev = "5aa93d4be778cf84714954c6d9f28631524610f7" }
+trusted-contracts = { git = "https://github.com/ZactoAI/trusted-data-router", branch = "main" }
