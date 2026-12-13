@@ -95,7 +95,8 @@ container gets the daemon's default log, which may not rotate. Inspect checks it
 ### Disks
 
 A disk is an allocation's writable storage with a hard size: a sparse ext4
-image, loop-mounted on the host and bound into the container. Writes past its
+image, loop-mounted on the host. A Docker container binds its data directory; a
+native sandbox mounts a volume of the same filesystem from its loop device. Writes past its
 size fail with ENOSPC inside the container and never fill the host's disk;
 deleted data goes back to the host, since the mount discards freed blocks. Its
 owner is the launch's numeric `user`, `uid:gid`, which owns the disk's data
