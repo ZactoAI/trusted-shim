@@ -2248,7 +2248,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5357,7 +5357,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6e4d69d0fa3e7f6f9cf6b53a0e83e4fc99ba3586f65ce166cff30bd13bb4ad2"
 dependencies = [
  "heck",
- "itertools 0.10.5",
+ "itertools 0.15.0",
  "log",
  "multimap",
  "petgraph",
@@ -5378,7 +5378,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.10.5",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -5540,7 +5540,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5779,7 +5779,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "regorus"
 version = "0.15.0"
-source = "git+https://github.com/attestx/regorus?rev=1bbb3e6798c85e4b30b298fad9b8fc207e8480cc#1bbb3e6798c85e4b30b298fad9b8fc207e8480cc"
+source = "git+https://github.com/ZactoAI/regorus?rev=1bbb3e6798c85e4b30b298fad9b8fc207e8480cc#1bbb3e6798c85e4b30b298fad9b8fc207e8480cc"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -6094,7 +6094,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7208,10 +7208,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -7722,7 +7722,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#859ab41d43a60e1b00d3f72e131323a65eb67f73"
 dependencies = [
  "async-trait",
  "hex",
@@ -7731,13 +7731,13 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "trusted-contracts 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7)",
+ "trusted-contracts 0.1.0 (git+https://github.com/ZactoAI/trusted-data-router?branch=main)",
 ]
 
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#859ab41d43a60e1b00d3f72e131323a65eb67f73"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -7756,7 +7756,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#859ab41d43a60e1b00d3f72e131323a65eb67f73"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
@@ -7768,7 +7768,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.21",
- "trusted-contracts 0.1.0 (git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7)",
+ "trusted-contracts 0.1.0 (git+https://github.com/ZactoAI/trusted-data-router?branch=main)",
  "trusted-rail",
 ]
 
