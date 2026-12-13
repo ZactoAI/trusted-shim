@@ -56,7 +56,13 @@ pub fn binding(request: &LaunchRequest) -> Result<Option<trusted_rail_execution:
         .transpose()
 }
 
-pub const NAME: &str = "attestx/authority-v2";
+/// The middleware's registered name, as a policy's `network_middlewares` entry
+/// names it. ClawUp's pod policy writes the same string
+/// (`runtime-provisioner/pod_policy.go`), so the two must agree: `validate_policy`
+/// below matches on it, and a policy whose middleware is named otherwise looks
+/// like one that has no mandate middleware at all.
+pub const NAME: &str = "ZactoAI/authority-v2";
+
 /// OpenShell's own maximum for a middleware's payload
 /// (`MAX_MIDDLEWARE_PAYLOAD_BYTES`); model requests with long histories need it.
 /// The gateway registration's `max_payload_bytes` sets the effective limit.

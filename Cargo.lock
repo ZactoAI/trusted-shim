@@ -5775,7 +5775,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 [[package]]
 name = "regorus"
 version = "0.15.0"
-source = "git+https://github.com/attestx/regorus?rev=1bbb3e6798c85e4b30b298fad9b8fc207e8480cc#1bbb3e6798c85e4b30b298fad9b8fc207e8480cc"
+source = "git+https://github.com/ZactoAI/regorus?rev=1bbb3e6798c85e4b30b298fad9b8fc207e8480cc#1bbb3e6798c85e4b30b298fad9b8fc207e8480cc"
 dependencies = [
  "anyhow",
  "lazy_static",
@@ -7680,7 +7680,7 @@ dependencies = [
 [[package]]
 name = "trusted-contracts"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7#5aa93d4be778cf84714954c6d9f28631524610f7"
+source = "git+https://github.com/ZactoAI/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7#5aa93d4be778cf84714954c6d9f28631524610f7"
 dependencies = [
  "serde",
 ]
@@ -7688,7 +7688,7 @@ dependencies = [
 [[package]]
 name = "trusted-data-router"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7#5aa93d4be778cf84714954c6d9f28631524610f7"
+source = "git+https://github.com/ZactoAI/trusted-data-router?rev=5aa93d4be778cf84714954c6d9f28631524610f7#5aa93d4be778cf84714954c6d9f28631524610f7"
 dependencies = [
  "async-trait",
  "serde",
@@ -7699,7 +7699,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "async-trait",
  "hex",
@@ -7714,7 +7714,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-enforce"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "alloy-consensus",
  "alloy-dyn-abi",
@@ -7733,7 +7733,7 @@ dependencies = [
 [[package]]
 name = "trusted-rail-execution"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
+source = "git+https://github.com/ZactoAI/trusted-rail?branch=main#9d8cd0082c43403274a1ba6de30fc4304c069b48"
 dependencies = [
  "async-trait",
  "ed25519-dalek 2.2.0",
@@ -7752,7 +7752,7 @@ dependencies = [
 [[package]]
 name = "trusted-router-transport"
 version = "0.1.0"
-source = "git+https://github.com/attestx/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
+source = "git+https://github.com/ZactoAI/trusted-data-router?rev=9ca1dd7bb2292deb9eedad219c2ea72568b85fbd#9ca1dd7bb2292deb9eedad219c2ea72568b85fbd"
 dependencies = [
  "async-trait",
  "axum",
