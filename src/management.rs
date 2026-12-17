@@ -31,6 +31,24 @@ pub struct Ingress {
     /// Require body-bound, durably single-use control-plane approval.
     #[serde(default, skip_serializing_if = "is_false")]
     pub single_use: bool,
+    /// The caller's own request headers passed on to the application, beside
+    /// `content-type` and `accept` (an application's session id, say): at most
+    /// 8 lowercase `x-` names, never `x-trusted-*`, `x-forwarded-*` or
+    /// `x-real-ip`. A grant binds the method, path and body, not these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forward_headers: Vec<String>,
+}
+/// A header an ingress may pass on (`Ingress::forward_headers`).
+pub fn forwardable_header(name: &str) -> bool {
+    name.len() > 2
+        && name.len() <= 64
+        && name.starts_with("x-")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !name.starts_with("x-trusted-")
+        && !name.starts_with("x-forwarded-")
+        && name != "x-real-ip"
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -60,6 +78,10 @@ impl Ingress {
                     || e.len() > 128
                     || !e.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             })
+            || self.forward_headers.len() > 8
+            || !self.forward_headers.iter().all(|h| forwardable_header(h))
+            || (1..self.forward_headers.len())
+                .any(|i| self.forward_headers[..i].contains(&self.forward_headers[i]))
         {
             return Err(Error::InvalidContract);
         }
@@ -450,7 +472,8 @@ async fn proxy(
     let mut upstream = service
         .client
         .request(parts.method, format!("http://{}{path}", service.target));
-    for name in ["content-type", "accept"] {
+    let forwarded = ingress.forward_headers.iter().map(String::as_str);
+    for name in ["content-type", "accept"].into_iter().chain(forwarded) {
         if let Some(value) = parts.headers.get(name) {
             upstream = upstream.header(name, value);
         }
@@ -484,4 +507,55 @@ async fn proxy(
             },
         )))
         .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+#[cfg(test)]
+mod forward_header_tests {
+    use super::*;
+
+    fn ingress(headers: &[&str]) -> Ingress {
+        Ingress {
+            paths: vec!["/v1/chat/completions".into()],
+            methods: vec!["POST".into()],
+            bearer_env: None,
+            single_use: false,
+            forward_headers: headers.iter().map(|h| h.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn only_plain_application_headers_are_forwarded() {
+        assert!(ingress(&[]).validate().is_ok());
+        assert!(ingress(&["x-hermes-session-id"]).validate().is_ok());
+        for bad in [
+            "authorization",
+            "cookie",
+            "host",
+            "X-Hermes-Session-Id",
+            "x-trusted-access",
+            "x-trusted-route",
+            "x-forwarded-for",
+            "x-real-ip",
+            "x-",
+            "x-a b",
+        ] {
+            assert!(ingress(&[bad]).validate().is_err(), "{bad}");
+        }
+        assert!(ingress(&["x-a", "x-a"]).validate().is_err());
+        let nine: Vec<String> = (0..9).map(|i| format!("x-h{i}")).collect();
+        let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
+        assert!(ingress(&nine).validate().is_err());
+    }
+
+    #[test]
+    fn a_manifest_from_before_has_none() {
+        let old: Ingress = serde_json::from_value(serde_json::json!(
+            {"paths": ["/v1/chat/completions"], "methods": ["POST"], "bearer_env": null}
+        ))
+        .unwrap();
+        assert!(old.forward_headers.is_empty());
+        assert!(!serde_json::to_string(&old)
+            .unwrap()
+            .contains("forward_headers"));
+    }
 }
