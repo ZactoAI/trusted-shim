@@ -95,6 +95,7 @@ uses only what a node advertises.
 | `chisel-network-v1` | Connections can use an upstream Chisel client (`tunnel_binary`) |
 | `runtime-management-v1` | The administrator `control` service: metadata, logs, exec, restart |
 | `single-use-ingress-v1` | Ingress rules with `single_use: true` |
+| `forward-headers-v1` | Ingress rules with `forward_headers`: the caller's own `x-` headers passed on to the application |
 | `runtime-resume-v1` | `resume` for Docker runtimes |
 | `runtime-cpu-shares-v1` | `limits.cpu_shares`: a CPU weight under contention, not a cap |
 | `runtime-long-stop-v1` | `driver_options.stop_timeout_s` up to 3600 s, the grace period between SIGTERM and SIGKILL |
