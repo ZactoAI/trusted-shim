@@ -62,6 +62,13 @@ pub fn binding(request: &LaunchRequest) -> Result<Option<trusted_rail_execution:
 /// below matches on it, and a policy whose middleware is named otherwise looks
 /// like one that has no mandate middleware at all.
 pub const NAME: &str = "ZactoAI/authority-v2";
+/// The name policies of earlier launches give the same middleware. A launch is
+/// bound to its policy's hash, so its policy keeps this name for its lifetime.
+/// The gateway registers this name too, at the same endpoint and audience.
+pub const EARLIER_NAME: &str = "attestx/authority-v2";
+fn is_authority(middleware: &str) -> bool {
+    [NAME, EARLIER_NAME].contains(&middleware)
+}
 
 /// OpenShell's own maximum for a middleware's payload
 /// (`MAX_MIDDLEWARE_PAYLOAD_BYTES`); model requests with long histories need it.
@@ -74,7 +81,7 @@ pub fn validate_policy(request: &LaunchRequest, policy: &sandbox::v1::SandboxPol
     let guards: Vec<_> = policy
         .network_middlewares
         .values()
-        .filter(|m| m.middleware == NAME)
+        .filter(|m| is_authority(&m.middleware))
         .collect();
     let Some(binding) = binding(request)? else {
         // Installing the extension on a node does not opt all its workloads
@@ -100,7 +107,7 @@ pub fn validate_policy(request: &LaunchRequest, policy: &sandbox::v1::SandboxPol
         || policy
             .network_middlewares
             .values()
-            .any(|m| m.middleware != NAME && m.order >= guard.order)
+            .any(|m| !is_authority(&m.middleware) && m.order >= guard.order)
         || policy
             .network_policies
             .values()
@@ -458,8 +465,8 @@ fn validate_config(
     request: Rpc<ValidateConfigRequest>,
 ) -> std::result::Result<Response<ValidateConfigResponse>, Status> {
     let request = request.into_inner();
-    let valid =
-        request.middleware_name == NAME && request.config.is_none_or(|c| c.fields.is_empty());
+    let valid = is_authority(&request.middleware_name)
+        && request.config.is_none_or(|c| c.fields.is_empty());
     Ok(Response::new(ValidateConfigResponse {
         valid,
         reason: if valid {
@@ -583,7 +590,7 @@ impl Middleware {
         if context.sandbox_id != sandbox
             || context.request_id.is_empty()
             || head.phase != SupervisorMiddlewarePhase::PreCredentials as i32
-            || head.middleware_name != NAME
+            || !is_authority(&head.middleware_name)
             || head.config.as_ref().is_some_and(|c| !c.fields.is_empty())
         {
             return false;
@@ -643,7 +650,7 @@ impl Middleware {
         if context.sandbox_id != sandbox
             || context.request_id.is_empty()
             || head.phase != SupervisorMiddlewarePhase::PreCredentials as i32
-            || head.middleware_name != NAME
+            || !is_authority(&head.middleware_name)
             || head.config.as_ref().is_some_and(|c| !c.fields.is_empty())
             || body.len() > MAX_BODY as usize
         {
@@ -907,7 +914,7 @@ impl HttpHooks for Middleware {
                     .response
                     .ok_or_else(|| Status::invalid_argument("response required"))?;
                 if context.sandbox_id != sandbox
-                    || head.middleware_name != NAME
+                    || !is_authority(&head.middleware_name)
                     || head.phase != SupervisorMiddlewarePhase::PreReturn as i32
                     || !(200..=599).contains(&response.status_code)
                 {
@@ -1099,6 +1106,14 @@ mod tests {
         assert!(
             client
                 .validate_config(rpc(Some(&gateway), &key, validate(NAME)))
+                .await
+                .unwrap()
+                .into_inner()
+                .valid
+        );
+        assert!(
+            client
+                .validate_config(rpc(Some(&gateway), &key, validate(EARLIER_NAME)))
                 .await
                 .unwrap()
                 .into_inner()
@@ -1391,6 +1406,18 @@ mod tests {
             },
         );
         assert!(validate_policy(&launch, &policy).is_ok());
+        // An earlier launch's policy names the same guard; one policy has one guard.
+        let mut earlier = policy.clone();
+        let guard = earlier.network_middlewares.get_mut("authority").unwrap();
+        guard.middleware = EARLIER_NAME.into();
+        let second = guard.clone();
+        assert!(validate_policy(&launch, &earlier).is_ok());
+        let mut unbound = launch.clone();
+        unbound.extensions.clear();
+        assert!(validate_policy(&unbound, &earlier).is_err());
+        let mut both = policy.clone();
+        both.network_middlewares.insert("earlier".into(), second);
+        assert!(validate_policy(&launch, &both).is_err());
         let mut weak = policy.clone();
         weak.network_middlewares
             .get_mut("authority")

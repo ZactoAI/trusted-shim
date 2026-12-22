@@ -212,6 +212,12 @@ mode 0600, and cannot be symlinks. Register the service under its exact name at
 the OpenShell gateway with HTTP hooks support, a 256 KiB payload bound and a
 sufficient request timeout (up to 30 seconds).
 
+The middleware also answers to `attestx/authority-v2`, the name in the policies of
+earlier launches: a launch is bound to its policy's hash, so its policy keeps its
+name. A gateway with such launches registers both names at the same
+`grpc_endpoint`, each with the same explicit `audience`, the shim's
+`gateway_audience`. A policy attaches one of them.
+
 A gateway on another host than its nodes, such as Fleet's embedded gateway,
 still describes every registered middleware when it starts. Register
 `ZactoAI/authority-v2` at a loopback `grpc_endpoint` (`https://127.0.0.1:PORT`;
