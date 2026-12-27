@@ -1,8 +1,15 @@
 //! Reuses the upstream Groth16 verifier, including its recursion VK allowlist.
-use crate::{proof::*, Error, Result};
+use crate::{openshell::proofs::Program, proof::*, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zkm_verifier::{Groth16Verifier, GROTH16_VK_BYTES};
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Mutex,
+};
+use trusted_rail_execution::Outcome;
+use zkm_core_executor::ZKMReduceProof;
+use zkm_pcs::koala_bear_poseidon2::KoalaBearPoseidon2Compress;
+use zkm_verifier::{Groth16Verifier, StarkVerifier, GROTH16_VK_BYTES};
 
 pub struct ZirenGroth16Verifier {
     approved: ProgramRef,
@@ -100,4 +107,83 @@ fn proof_bytes(receipt: &ProofReceipt) -> Result<Vec<u8>> {
     }
     let proof = hex::decode(&wire.encoded_proof).map_err(|_| Error::Untrusted)?;
     Ok([key_hash[..4].to_vec(), proof].concat())
+}
+
+/// Verifies compressed proofs of the approved guests, and remembers which public
+/// values it verified: one proof covers a whole run of decisions.
+pub struct CompressedVerifier {
+    keys: BTreeMap<String, Vec<u8>>,
+    verified: Mutex<HashSet<[u8; 32]>>,
+}
+/// A forgotten run is verified again.
+const REMEMBERED: usize = 4096;
+
+// As the network returns it, and as zkm-verifier's `ZKMProof` is encoded: the variant's
+// index, then its content. `Core` only keeps `Compressed` at index 1.
+#[derive(Deserialize)]
+enum NetworkCompressed {
+    Compressed(Box<ZKMReduceProof<KoalaBearPoseidon2Compress>>),
+}
+#[derive(Serialize)]
+#[allow(dead_code)]
+enum VerifierProof<'a> {
+    Core(()),
+    Compressed(&'a ZKMReduceProof<KoalaBearPoseidon2Compress>),
+}
+
+impl CompressedVerifier {
+    pub fn new(programs: &[Program]) -> Result<Self> {
+        let mut keys = BTreeMap::new();
+        for program in programs {
+            let key = std::fs::read(&program.stark_vk_file).map_err(|_| Error::Unavailable)?;
+            // A key of another guest would make every proof of this one look forged.
+            if hex::encode(Sha256::digest(&key)) != program.stark_vk_sha256
+                || keys
+                    .insert(program.program_vkey_hash.clone(), key)
+                    .is_some()
+            {
+                return Err(Error::InvalidContract);
+            }
+        }
+        if keys.is_empty() {
+            return Err(Error::InvalidContract);
+        }
+        Ok(Self {
+            keys,
+            verified: Mutex::default(),
+        })
+    }
+}
+impl trusted_rail_execution::ProofVerifier for CompressedVerifier {
+    fn verify(&self, program: &str, public_values: &[u8], receipt: Option<&[u8]>) -> Outcome {
+        let Some(key) = self.keys.get(program) else {
+            return Outcome::UnknownProgram;
+        };
+        let mut run = Sha256::new();
+        run.update(Sha256::digest(key));
+        run.update(public_values);
+        let run: [u8; 32] = run.finalize().into();
+        let mut verified = self.verified.lock().unwrap_or_else(|e| e.into_inner());
+        if verified.contains(&run) {
+            return Outcome::Valid;
+        }
+        let Some(receipt) = receipt else {
+            return Outcome::ReceiptNeeded;
+        };
+        let proof = serde_json::from_slice(receipt).ok().and_then(
+            |NetworkCompressed::Compressed(proof)| {
+                bincode::serialize(&VerifierProof::Compressed(&proof)).ok()
+            },
+        );
+        match proof.map(|proof| StarkVerifier::verify(&proof, public_values, key)) {
+            Some(Ok(())) => {
+                if verified.len() >= REMEMBERED {
+                    verified.clear();
+                }
+                verified.insert(run);
+                Outcome::Valid
+            }
+            _ => Outcome::Invalid,
+        }
+    }
 }

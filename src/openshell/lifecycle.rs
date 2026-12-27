@@ -219,11 +219,7 @@ impl ManagedNativeDriver {
              CREATE TABLE IF NOT EXISTS allocations(slot TEXT PRIMARY KEY, record TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS identities(id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL);",
         ))?;
-        db(connection.execute_batch(
-            "CREATE TABLE IF NOT EXISTS mandate_receipts(
-            sandbox TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL,
-            PRIMARY KEY(sandbox,request));",
-        ))?;
+        super::proofs::Journal::create(&connection)?;
         File::open(&state)
             .and_then(|f| f.sync_all())
             .map_err(|_| Error::Unavailable)?;
@@ -661,20 +657,9 @@ impl ManagedNativeDriver {
         Ok((binding, hosts))
     }
 
-    /// `None` records a request passed to a platform host without the Authority.
-    pub(crate) fn remember_mandate(
-        &self,
-        sandbox: &str,
-        request: &str,
-        receipt: Option<&trusted_rail_execution::Receipt>,
-    ) -> Result<()> {
-        let body = serde_json::to_string(&receipt).map_err(|_| Error::InvalidContract)?;
-        let connection = self.connection.lock().map_err(|_| Error::Unavailable)?;
-        db(connection.execute(
-            "INSERT INTO mandate_receipts VALUES(?1,?2,?3)",
-            params![sandbox, request, body],
-        ))?;
-        Ok(())
+    /// The receipts of mandate-bound requests, and the checks of their proofs.
+    pub(crate) fn mandate_journal(&self) -> super::proofs::Journal {
+        super::proofs::Journal(self.connection.clone())
     }
 
     pub(crate) fn mandate_receipt(
