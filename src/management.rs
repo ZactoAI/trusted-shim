@@ -15,8 +15,11 @@ use axum::{
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{net::SocketAddr, sync::Arc};
-use tokio_util::sync::CancellationToken;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+};
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use trusted_data_router::ServiceSpec;
 use trusted_router_transport::grants::{Grant, Purpose, Verifier};
 
@@ -140,6 +143,15 @@ impl Runtime {
             Self::Native(_) => Err(StatusCode::NOT_FOUND),
         }
     }
+}
+
+/// Restarts under way in this process. One that ends before a restart does would leave
+/// the runtime stopped.
+static RESTARTS: LazyLock<TaskTracker> = LazyLock::new(TaskTracker::new);
+
+pub(crate) async fn restarts_done() {
+    RESTARTS.close();
+    RESTARTS.wait().await;
 }
 
 struct Service {
@@ -359,11 +371,12 @@ async fn restart(
         .slots
         .try_acquire()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    service
-        .driver
-        .docker()?
-        .restart(&service.execution, expires_at)
+    let (driver, execution) = (service.driver.docker()?.clone(), service.execution.clone());
+    // Stopping the runtime closes its connections, this request's among them.
+    RESTARTS
+        .spawn(async move { driver.restart(&execution, expires_at).await })
         .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .map_err(failure)?;
     Ok(Json(serde_json::json!({"restarted":true})))
 }

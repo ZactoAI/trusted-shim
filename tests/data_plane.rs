@@ -76,6 +76,11 @@ impl Shim {
         panic!("the shim did not start");
     }
     async fn call(&self, command: serde_json::Value) -> serde_json::Value {
+        let answer = self.send(command).await;
+        assert!(answer["error"].is_null(), "{answer}");
+        answer["result"].clone()
+    }
+    async fn send(&self, command: serde_json::Value) -> serde_json::Value {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut socket = tokio::net::UnixStream::connect(self.state.join("control.sock"))
             .await
@@ -88,9 +93,7 @@ impl Shim {
         socket.shutdown().await.unwrap();
         let mut bytes = Vec::new();
         socket.read_to_end(&mut bytes).await.unwrap();
-        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(answer["error"].is_null(), "{answer}");
-        answer["result"].clone()
+        serde_json::from_slice(&bytes).unwrap()
     }
     fn end(&mut self, signal: &str) {
         assert!(std::process::Command::new("kill")
@@ -182,8 +185,9 @@ async fn runtime_network(chisel: bool, restarts: bool) {
         "environment":{},"limits":{"cpu_millicores":250,"memory_bytes":134217728},
         "policy":{"issuer":"fleet","policy_id":"no-policy-claim","version":0,"sha256":""},
         "trust":{"attestation":{"mode":"skip_non_tee"},"policy_proof":"not_required","attestation_proof":"not_required"},
-        "services":[{"id":{"namespace":"film","workload":"comfy-test","service":"http"},"protocol":"http1","endpoint_ref":"app"}],
-        "driver_options":{"port":port,"container_port":8080,"stop_timeout_s":1}
+        "services":[{"id":{"namespace":"film","workload":"comfy-test","service":"http"},"protocol":"http1","endpoint_ref":"app"},
+            {"id":{"namespace":"film","workload":"comfy-test","service":"control"},"protocol":"http1","endpoint_ref":"control"}],
+        "driver_options":{"port":port,"container_port":8080,"stop_timeout_s": if restarts { 6 } else { 1 }}
     })).unwrap();
     let grant = Grant {
         iss: issuer.into(),
@@ -207,18 +211,32 @@ async fn runtime_network(chisel: bool, restarts: bool) {
             sha256: "ab".repeat(32),
         },
     };
-    let token = grants::sign(&key, &grant).unwrap();
-    let expected = json!({"execution":request.execution,"service":request.services[0]});
+    let control = Grant {
+        service: request.services[1].id.clone(),
+        ..grant.clone()
+    };
+    let tokens: Vec<_> = [&grant, &control]
+        .into_iter()
+        .zip(&request.services)
+        .map(|(grant, service)| {
+            (
+                json!({"execution":request.execution,"service":service}),
+                grants::sign(&key, grant).unwrap(),
+            )
+        })
+        .collect();
     let handler = move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
-        let token = token.clone();
-        let expected = expected.clone();
+        let token = tokens
+            .iter()
+            .find(|(expected, _)| *expected == body)
+            .map(|(_, token)| token.clone());
         async move {
             if headers.get("authorization").and_then(|v| v.to_str().ok())
                 != Some("Bearer test-node-bootstrap")
-                || body != expected
             {
                 return Err(StatusCode::FORBIDDEN);
             }
+            let token = token.ok_or(StatusCode::FORBIDDEN)?;
             Ok(Json(json!({"token":token})))
         }
     };
@@ -344,6 +362,67 @@ async fn runtime_network(chisel: bool, restarts: bool) {
             assert_eq!(shim.call(connect.clone()).await["connected_worker"], true);
             assert_eq!(shim.workers(), workers, "the restarted shim replaced it");
         }
+        // The administrator restarts the application through the same worker, which
+        // sees its runtime stop meanwhile and must still start it again.
+        let started = || {
+            let out = std::process::Command::new("docker")
+                .args([
+                    "inspect",
+                    "--format",
+                    "{{.State.StartedAt}} {{.State.Running}}",
+                ])
+                .arg(&_cleanup.0)
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let before = started();
+        let access_app = access.clone();
+        let access = grants::sign(
+            &key,
+            &Grant {
+                purpose: Purpose::Access,
+                ..control.clone()
+            },
+        )
+        .unwrap();
+        let restart = format!("http://{relay_addr}/v1/http/{}/restart", control.route_id());
+        // The answer is lost with the connection.
+        let _ = http
+            .post(&restart)
+            .header("x-trusted-access", &access)
+            .send()
+            .await;
+        let mut after = started();
+        for _ in 0..100 {
+            if after != before && after.trim_end().ends_with("true") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            after = started();
+        }
+        assert!(
+            after != before && after.trim_end().ends_with("true"),
+            "{after}"
+        );
+        // Fleet's next probe connects it again.
+        response = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let _ = shim.send(connect.clone()).await;
+                match http
+                    .get(&url)
+                    .header("x-trusted-access", &access_app)
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status() == 200 => return r,
+                    _ => tokio::time::sleep(Duration::from_millis(200)).await,
+                }
+            }
+        })
+        .await
+        .expect("the restarted application is reachable");
+        assert!(!response.chunk().await.unwrap().unwrap().is_empty());
         let gone = shim
             .call(json!({"operation":"delete","execution":request.execution}))
             .await;
