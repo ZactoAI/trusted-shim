@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod lifecycle;
 pub mod mandates;
 pub mod network;
+mod prices;
 pub mod proofs;
 pub mod services;
 

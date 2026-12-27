@@ -310,6 +310,7 @@ impl Server {
             client: client.clone(),
             checks: verifier.is_some(),
             adapters: Arc::new(Adapters::builtin()),
+            prices: Arc::new(super::prices::Prices::new()?),
             authentication: Arc::new(Authentication {
                 issuer: config.gateway_issuer,
                 audience: config.gateway_audience,
@@ -580,6 +581,7 @@ struct Middleware {
     /// Whether the proofs of what is dispatched are checked.
     checks: bool,
     adapters: Arc<Adapters>,
+    prices: Arc<super::prices::Prices>,
     authentication: Arc<Authentication>,
 }
 fn denied(code: &str) -> HttpDenial {
@@ -713,7 +715,7 @@ impl Middleware {
                 .map_err(|_| fail())?;
             return Ok(None);
         }
-        let action = match typed {
+        let action = match self.prices.value(typed, &self.adapters).await {
             Typed::Money(action) | Typed::Http(action) => action,
             Typed::Refused(_) => return Err(fail()),
         };

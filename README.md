@@ -259,6 +259,12 @@ response is an observed result, not proof of settlement. This adds no TEE claim.
 The Authority backend must separately authorize the exact allocation/lease/node
 binding for the supplied credential; never give this token to the sandbox.
 
+An order that the market may fill at another price than its own, a sell or one whose
+trigger fills at the market, is valued at the exchange's current price before the
+Authority decides it. The node reads that price from the exchange itself, over HTTPS, at
+the host the adapter names (Hyperliquid's `/info`), so it needs to reach it. An order
+that could open a position is refused when the price cannot be read.
+
 ### Checking proofs
 
 The Authority signs a decision at once and proves it minutes later. With `proof_check`
