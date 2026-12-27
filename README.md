@@ -258,3 +258,27 @@ is ambiguous, budget remains consumed and the request is not resent. An HTTP
 response is an observed result, not proof of settlement. This adds no TEE claim.
 The Authority backend must separately authorize the exact allocation/lease/node
 binding for the supplied credential; never give this token to the sandbox.
+
+### Checking proofs
+
+The Authority signs a decision at once and proves it minutes later. With `proof_check`
+in the extension's configuration, the node fetches each dispatched request's proof and
+checks that it is valid and covers exactly the signed decision:
+
+```json
+"proof_check": {"mode": "report", "overdue_s": 3600, "programs": [{
+  "program_vkey_hash": "0x…", "stark_vk_sha256": "…", "stark_vk_file": "/etc/…/vk.bin"}]}
+```
+
+The two hashes are in the Authority's `guest/program.json`, and the file is its
+`guest/vk.bin`. List every guest the Authority may prove with, and add a new one here
+before the Authority starts to use it.
+
+`report` changes no request. Two findings are logged as errors and kept, with the signed
+decision, in `mandate_checks` and `mandate_receipts` of the node's `openshell.sqlite`: a
+valid proof that covers another decision, and a proof that is invalid twice. A proof that
+is late, by a program not listed, or not answered for is logged as a warning after
+`overdue_s` and given up after seven days. If the check cannot start, for example because
+of a missing key file, it says so in the journal and enforcement continues without it.
+It needs a build with the `ziren` feature, whose locked Ziren can verify the guest's
+proofs; `tests/receipt.rs` checks that with a real one.

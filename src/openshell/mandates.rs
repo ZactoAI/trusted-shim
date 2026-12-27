@@ -142,6 +142,9 @@ pub struct Config {
     pub tls_cert_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_key_file: Option<PathBuf>,
+    /// Checks each decision's proof once there is one. Without it, none is checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_check: Option<super::proofs::Config>,
 }
 
 fn private_file(path: &Path) -> Result<Vec<u8>> {
@@ -294,9 +297,18 @@ impl Server {
                 .map_err(|_| Error::InvalidContract)?,
             authority_keys(&config.authority_public_key)?,
         );
+        let client = Arc::new(client);
+        // Enforcement never depends on this: a mistake here must not refuse requests.
+        let verifier = config.proof_check.as_ref().and_then(|check| {
+            super::proofs::verifier(check)
+                .inspect_err(|error| eprintln!("shim mandate proof check unavailable: {error}"))
+                .ok()
+                .map(|verifier| (verifier, check.overdue_s))
+        });
         let service = Middleware {
-            driver,
-            client: Arc::new(client),
+            driver: driver.clone(),
+            client: client.clone(),
+            checks: verifier.is_some(),
             adapters: Arc::new(Adapters::builtin()),
             authentication: Arc::new(Authentication {
                 issuer: config.gateway_issuer,
@@ -308,6 +320,15 @@ impl Server {
             transport(config.listen, config.tls_cert_file, config.tls_key_file).await?;
         let ready = Arc::new(AtomicBool::new(true));
         let active = ready.clone();
+        if let Some((verifier, overdue_s)) = verifier {
+            let checker = super::proofs::Checker {
+                journal: driver.mandate_journal(),
+                client,
+                verifier,
+                overdue_s,
+            };
+            tokio::spawn(checker.run(stop.clone()));
+        }
         let task = tokio::spawn(async move {
             let _ = server
                 .add_service(
@@ -556,6 +577,8 @@ fn head_pass(
 struct Middleware {
     driver: ManagedNativeDriver,
     client: Arc<Client<HttpAuthority>>,
+    /// Whether the proofs of what is dispatched are checked.
+    checks: bool,
     adapters: Arc<Adapters>,
     authentication: Arc<Authentication>,
 }
@@ -635,7 +658,8 @@ impl Middleware {
             self.adapters.is_model_host(&target.host),
         ) && self
             .driver
-            .remember_mandate(sandbox, &context.request_id, None)
+            .mandate_journal()
+            .remember(sandbox, &context.request_id, None, None)
             .is_ok()
     }
 
@@ -684,7 +708,8 @@ impl Middleware {
         );
         if platform_pass(&platform, &typed, &target.scheme, &target.host, target.port) {
             self.driver
-                .remember_mandate(sandbox, &context.request_id, None)
+                .mandate_journal()
+                .remember(sandbox, &context.request_id, None, None)
                 .map_err(|_| fail())?;
             return Ok(None);
         }
@@ -711,8 +736,10 @@ impl Middleware {
             return Err(fail());
         };
         let receipt = permit.receipt();
+        let check_at = self.checks.then(super::proofs::now);
         self.driver
-            .remember_mandate(sandbox, &context.request_id, Some(&receipt))
+            .mandate_journal()
+            .remember(sandbox, &context.request_id, Some(&receipt), check_at)
             .map_err(|_| fail())?;
         Ok(Some(receipt))
     }
@@ -1508,6 +1535,14 @@ mod tests {
                 "gateway_public_key":"22".repeat(32)
             }))
         };
+        // A proof check is optional, and has only the modes that exist.
+        let mut checked = serde_json::to_value(config(json!({})).unwrap()).unwrap();
+        assert!(checked.get("proof_check").is_none());
+        checked["proof_check"] = json!({"mode":"report","programs":[]});
+        assert!(serde_json::from_value::<Config>(checked.clone()).is_ok());
+        checked["proof_check"]["mode"] = "halt".into();
+        assert!(serde_json::from_value::<Config>(checked).is_err());
+
         let set = authority.public_keys().to_hex();
         assert_eq!(set.keys().collect::<Vec<_>>(), ["ed25519", "ml-dsa-65"]);
 

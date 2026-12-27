@@ -9,6 +9,7 @@ pub mod gateway;
 pub mod lifecycle;
 pub mod mandates;
 pub mod network;
+pub mod proofs;
 pub mod services;
 
 use crate::{Error, Result};
