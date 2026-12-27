@@ -16,6 +16,24 @@ UID. Each request is one bounded JSON message, and an accepted request runs to
 completion even if the caller goes away. A lost connection never leaves an
 operation half done.
 
+### Connections outlive the service
+
+Each Docker allocation's connections, its tunnel to the relay with the `control` and
+ingress listeners in front of the application, run in a process of their own that shim
+starts from its own program. A shim that stops, crashes or is upgraded leaves those
+processes running, and the next one finds each through a socket beside its record in
+`networks/` and takes it over, so open streams continue. The service unit needs
+`KillMode=process`: with `control-group`, systemd ends them together with shim.
+
+The allocation's network lock stays the only authority: a stop or delete closes it and
+waits for its holder, whichever shim started that process. A process keeps the program it
+was started with until its runtime or its record changes. To move one to the current
+program at once, end it; Fleet's next probe connects the allocation again, and its open
+streams close.
+
+TEE and OpenShell allocations keep their connections inside shim, so a restart closes
+those streams and connects them again.
+
 ### Never run anything twice
 
 Fleet owns placement and retries. Shim owns what actually happens on the machine:

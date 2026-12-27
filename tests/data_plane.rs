@@ -20,16 +20,115 @@ use trusted_shim::{
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Docker and preloaded python:3.12-slim"]
 async fn real_runtime_drains_network_before_releasing_its_port() {
-    runtime_network(false).await;
+    runtime_network(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Docker and preloaded python:3.12-slim"]
+async fn a_stream_outlives_its_shim() {
+    runtime_network(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires local Docker, python:3.12-slim and TRUSTED_ROUTER_TUNNEL_BINARY"]
+async fn a_chisel_stream_outlives_its_shim() {
+    runtime_network(true, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires local Docker, python:3.12-slim and TRUSTED_ROUTER_TUNNEL_BINARY"]
 async fn real_runtime_chisel_drains_network_before_releasing_its_port() {
-    runtime_network(true).await;
+    runtime_network(true, false).await;
 }
 
-async fn runtime_network(chisel: bool) {
+/// The runtime program as a node's service runs it, and a client of its socket.
+struct Shim {
+    process: std::process::Child,
+    state: std::path::PathBuf,
+}
+impl Shim {
+    async fn start(program: &std::path::Path, state: &std::path::Path) -> Self {
+        let mut shim = Self {
+            process: Self::spawn(program, state),
+            state: state.into(),
+        };
+        shim.ready().await;
+        shim
+    }
+    fn spawn(program: &std::path::Path, state: &std::path::Path) -> std::process::Child {
+        std::process::Command::new(program)
+            .args(["--serve", "--state-dir"])
+            .arg(state)
+            .args(["--node-id", "local-edge"])
+            .spawn()
+            .unwrap()
+    }
+    async fn ready(&mut self) {
+        for _ in 0..500 {
+            if tokio::net::UnixStream::connect(self.state.join("control.sock"))
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the shim did not start");
+    }
+    async fn call(&self, command: serde_json::Value) -> serde_json::Value {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut socket = tokio::net::UnixStream::connect(self.state.join("control.sock"))
+            .await
+            .unwrap();
+        let request = json!({"protocol":1,"node_id":"local-edge","command":command});
+        socket
+            .write_all(&serde_json::to_vec(&request).unwrap())
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+        let mut bytes = Vec::new();
+        socket.read_to_end(&mut bytes).await.unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(answer["error"].is_null(), "{answer}");
+        answer["result"].clone()
+    }
+    fn end(&mut self, signal: &str) {
+        assert!(std::process::Command::new("kill")
+            .args([signal, &self.process.id().to_string()])
+            .status()
+            .unwrap()
+            .success());
+        self.process.wait().unwrap();
+    }
+    /// The processes that hold this state's connections.
+    fn workers(&self) -> Vec<String> {
+        let state = self.state.to_str().unwrap().as_bytes();
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .flatten()
+            .filter(|p| {
+                std::fs::read(p.path().join("cmdline")).is_ok_and(|line| {
+                    let args: Vec<_> = line.split(|b| *b == 0).collect();
+                    args.contains(&b"--connect".as_slice()) && args.contains(&state)
+                })
+            })
+            .map(|p| p.file_name().into_string().unwrap())
+            .collect()
+    }
+}
+impl Drop for Shim {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        for pid in self.workers() {
+            let _ = std::process::Command::new("kill").arg(pid).status();
+        }
+    }
+}
+
+/// `restarts`: the runtime program owns the allocation, and is stopped, killed and
+/// replaced by another copy of itself while a client reads the application's stream.
+async fn runtime_network(chisel: bool, restarts: bool) {
     let temp = tempfile::tempdir().unwrap();
     let private = temp.path().join("key.pem");
     let public = temp.path().join("pub.pem");
@@ -146,7 +245,20 @@ async fn runtime_network(chisel: bool) {
     };
     let driver =
         Arc::new(DockerDriver::new(temp.path().join("state"), "local-edge".into()).unwrap());
-    let status = driver.launch(&request).await.unwrap();
+    let program = std::path::PathBuf::from(env!("CARGO_BIN_EXE_trusted-shim-runtime"));
+    let mut shim = match restarts {
+        true => Some(Shim::start(&program, &temp.path().join("state")).await),
+        false => None,
+    };
+    let runtime_id = match &shim {
+        Some(shim) => shim
+            .call(json!({"operation":"launch","request":request}))
+            .await["runtime_id"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        None => driver.launch(&request).await.unwrap().runtime_id,
+    };
     struct Cleanup(String);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -155,9 +267,9 @@ async fn runtime_network(chisel: bool) {
                 .output();
         }
     }
-    let _cleanup = Cleanup(status.runtime_id);
+    let _cleanup = Cleanup(runtime_id);
     let http = reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(if restarts { 60 } else { 3 }))
         .build()
         .unwrap();
     for _ in 0..80 {
@@ -173,9 +285,16 @@ async fn runtime_network(chisel: bool) {
     }
     let execution = request.execution.clone();
     let node_driver = driver.clone();
-    let network = tokio::spawn(async move {
-        data_plane::serve(&node_driver, &execution, &config, CancellationToken::new()).await
-    });
+    let connect = json!({"operation":"network","execution":execution,"config":config});
+    let network = match &shim {
+        Some(shim) => {
+            assert_eq!(shim.call(connect.clone()).await["connected_worker"], true);
+            None
+        }
+        None => Some(tokio::spawn(async move {
+            data_plane::serve(&node_driver, &execution, &config, CancellationToken::new()).await
+        })),
+    };
     let access = grants::sign(
         &key,
         &Grant {
@@ -209,12 +328,39 @@ async fn runtime_network(chisel: bool) {
         .unwrap()
         .unwrap()
         .starts_with(b"data: stream"));
-    driver.delete(&request.execution).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(2), network)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    if let Some(shim) = &mut shim {
+        let workers = shim.workers();
+        assert_eq!(workers.len(), 1);
+        let upgraded = temp.path().join("upgraded-shim");
+        std::fs::copy(&program, &upgraded).unwrap();
+        for signal in ["-TERM", "-KILL", "-TERM"] {
+            shim.end(signal);
+            // Longer than the stream could live on what was already on its way.
+            for _ in 0..40 {
+                assert!(!response.chunk().await.unwrap().unwrap().is_empty());
+            }
+            shim.process = Shim::spawn(&upgraded, &shim.state);
+            shim.ready().await;
+            assert_eq!(shim.call(connect.clone()).await["connected_worker"], true);
+            assert_eq!(shim.workers(), workers, "the restarted shim replaced it");
+        }
+        let gone = shim
+            .call(json!({"operation":"delete","execution":request.execution}))
+            .await;
+        assert_eq!(gone["cleaned"], true);
+        assert!(shim.workers().is_empty());
+        let left = std::fs::read_dir(shim.state.join("networks")).unwrap();
+        assert_eq!(left.count(), 0);
+    } else {
+        driver.delete(&request.execution).await.unwrap();
+    }
+    if let Some(network) = network {
+        tokio::time::timeout(Duration::from_secs(2), network)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
     assert!(driver.network_lease(&request.execution).await.is_err());
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Ok(Some(_)) = response.chunk().await {}
