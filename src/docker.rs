@@ -492,10 +492,13 @@ pub(crate) async fn consume_once(
     expires_at: u64,
 ) -> Result<bool> {
     tokio::task::spawn_blocking(move || {
-            let _file=available(OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path))?;
+            available(crate::database::private(&path))?;
             let mut db=rusqlite::Connection::open(path).map_err(|_|Error::Unavailable)?;
             db.busy_timeout(Duration::from_secs(5)).map_err(|_|Error::Unavailable)?;
-            db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS invocations(id TEXT PRIMARY KEY, expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS invocation_expiry ON invocations(expires);").map_err(|_|Error::Unavailable)?;
+            // The first users of a new journal switch it at once, and SQLite answers all but
+            // one of them busy without waiting. Either mode is durable and exclusive.
+            let _=db.execute_batch("PRAGMA journal_mode=WAL;");
+            db.execute_batch("PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS invocations(id TEXT PRIMARY KEY, expires INTEGER NOT NULL); CREATE INDEX IF NOT EXISTS invocation_expiry ON invocations(expires);").map_err(|_|Error::Unavailable)?;
             let transaction=db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|_|Error::Unavailable)?;
             let now=trusted_router_transport::grants::now();
             if now>=expires_at{return Err(Error::Untrusted)}
@@ -2809,5 +2812,63 @@ mod isolation_tests {
         let bytes = serde_json::to_vec(&full).unwrap();
         let loaded: Record = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(serde_json::to_vec(&loaded).unwrap(), bytes);
+    }
+}
+
+#[cfg(test)]
+mod journal_tests {
+    use super::*;
+
+    /// Each allocation's connections run in a process of their own, all with this journal.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn processes_consume_each_invocation_once() {
+        const KEYS: usize = 60;
+        let expires = trusted_router_transport::grants::now() + 300;
+        if let Some(path) = std::env::var_os("JOURNAL_OTHER_PROCESS") {
+            for key in 0..KEYS {
+                let uses = (0..2).map(|_| {
+                    tokio::spawn(consume_once(PathBuf::from(&path), key.to_string(), expires))
+                });
+                for used in futures_util::future::join_all(uses).await {
+                    if used.unwrap().unwrap() {
+                        println!("consumed {key}");
+                    }
+                }
+            }
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal.sqlite");
+        let processes: Vec<_> = (0..5)
+            .map(|_| {
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture"])
+                    .arg("docker::journal_tests::processes_consume_each_invocation_once")
+                    .env("JOURNAL_OTHER_PROCESS", &journal)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        let mut consumed = Vec::new();
+        for process in processes {
+            let output = process.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            consumed.extend(
+                String::from_utf8(output.stdout)
+                    .unwrap()
+                    .lines()
+                    .filter_map(|l| Some(l.split_once("consumed ")?.1.to_owned())),
+            );
+        }
+        consumed.sort();
+        let mut expected: Vec<_> = (0..KEYS).map(|k| k.to_string()).collect();
+        expected.sort();
+        assert_eq!(consumed, expected);
     }
 }

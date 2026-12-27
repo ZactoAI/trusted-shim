@@ -12,6 +12,8 @@
 //! delivery and the native readiness join. Application route publication joins durable service admission and app health. There is no local prover.
 
 pub use openshell::access;
+mod database;
+
 pub mod admission;
 pub mod attestation;
 pub mod connector;

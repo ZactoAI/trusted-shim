@@ -764,3 +764,41 @@ async fn independent_connections_share_atomic_budget_and_revocation_fences() {
         .activate(&retired, &p, &r.context, &r.previous_state_root, "shared")
         .is_err());
 }
+
+/// Runs this test binary again as another process that opens the same ledger.
+fn other_process(dir: &std::path::Path, action: &str) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "another_process_loses_no_decision"])
+        .env("LEDGER_OTHER_PROCESS", dir)
+        .env("LEDGER_OTHER_ACTION", action)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+}
+
+#[test]
+fn another_process_loses_no_decision() {
+    let (policy, request) = fixture();
+    if let Some(dir) = std::env::var_os("LEDGER_OTHER_PROCESS") {
+        let ledger = open(&std::path::Path::new(&dir).join("ledger.db"));
+        let action = std::env::var("LEDGER_OTHER_ACTION").unwrap();
+        if !action.is_empty() {
+            assert!(ledger.request(&action).is_ok(), "{action} was lost");
+        }
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = open(&dir.path().join("ledger.db"));
+    ledger.set_budget("shared", 10).unwrap();
+    stage(&ledger, &policy, &request, "one");
+    // A second service starts on the same file and exits, as a failed restart does.
+    other_process(dir.path(), "");
+    let mut request = request;
+    request.action_id = "second".into();
+    ledger.stage("two", &request, 1).unwrap();
+    other_process(dir.path(), "two");
+}

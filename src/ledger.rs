@@ -229,7 +229,7 @@ impl SqliteLedger {
         program: ProgramRef,
         verifier: Arc<dyn ReceiptVerifier>,
     ) -> Result<Self> {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         if program.kind != ProofKind::PolicyEvaluation
             || [&program.program_sha256, &program.verifying_key_sha256]
                 .iter()
@@ -242,19 +242,10 @@ impl SqliteLedger {
         if !meta.is_dir() || meta.permissions().mode() & 0o077 != 0 {
             return Err(Error::InvalidInput);
         }
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .map_err(|_| Error::Unavailable)?;
-        let meta = file.metadata().map_err(|_| Error::Unavailable)?;
-        if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 {
-            return Err(Error::InvalidInput);
-        }
+        crate::database::private(path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => Error::InvalidInput,
+            _ => Error::Unavailable,
+        })?;
         let mut c = db(Connection::open(path))?;
         db(c.busy_timeout(std::time::Duration::from_secs(5)))?;
         db(c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;

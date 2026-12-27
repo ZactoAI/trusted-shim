@@ -208,7 +208,10 @@ impl ManagedNativeDriver {
             return Err(Error::Untrusted);
         }
         let path = state.join("openshell.sqlite");
-        let _file = Self::private_file(path.clone())?;
+        crate::database::private(&path).map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => Error::Untrusted,
+            _ => Error::Unavailable,
+        })?;
         let connection = db(Connection::open(path))?;
         db(connection.busy_timeout(std::time::Duration::from_secs(5)))?;
         db(connection.execute_batch(
