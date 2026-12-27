@@ -649,11 +649,12 @@ async fn real_docker_runs_to_completion_and_reports_how_it_ended() {
     assert!(!docker(&["inspect", &name]).status.success());
 
     // A run past its memory limit reports that the OOM killer ended it.
+    // Docker can miss the kill of a container's last process, so the first one outlives it.
     let mut oom = request(&format!("job-oom-{id}"));
     oom.command = [
         "sh",
         "-c",
-        "a=$(head -c 134217728 /dev/zero | tr '\\0' x); echo ${#a}",
+        "(a=$(head -c 134217728 /dev/zero | tr '\\0' x); echo ${#a}); s=$?; sleep 1; exit $s",
     ]
     .map(String::from)
     .into();
