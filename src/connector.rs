@@ -207,32 +207,36 @@ pub async fn run(
     })
     .map_err(|_| Error::InvalidContract)?;
     hello.push(b'\n');
-    let control = async {
-        let mut daemons = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                Ok((mut socket, _)) = listener.accept() => {
-                    let hello = hello.clone();
-                    daemons.spawn(async move {
-                        if !same_user(&socket) || socket.write_all(&hello).await.is_err() {
-                            return false;
-                        }
-                        // A byte asks for the end; a daemon that leaves sends none.
-                        matches!(socket.read(&mut [0]).await, Ok(1))
-                    });
+    let result = {
+        let control = async {
+            let mut daemons = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    Ok((mut socket, _)) = listener.accept() => {
+                        let hello = hello.clone();
+                        daemons.spawn(async move {
+                            if !same_user(&socket) || socket.write_all(&hello).await.is_err() {
+                                return false;
+                            }
+                            // A byte asks for the end; a daemon that leaves sends none.
+                            matches!(socket.read(&mut [0]).await, Ok(1))
+                        });
+                    }
+                    Some(asked) = daemons.join_next() => if matches!(asked, Ok(true)) { return },
                 }
-                Some(asked) = daemons.join_next() => if matches!(asked, Ok(true)) { return },
             }
+        };
+        let ending = stop.clone();
+        let serve = data_plane::serve(&driver, &record.execution, &record.config, ending.clone());
+        tokio::pin!(serve, control);
+        tokio::select! {
+            result = &mut serve => result,
+            _ = &mut control => { ending.cancel(); serve.await }
         }
-    };
-    let ending = stop.clone();
-    let serve = data_plane::serve(&driver, &record.execution, &record.config, ending.clone());
-    tokio::pin!(serve, control);
-    let result = tokio::select! {
-        result = &mut serve => result,
-        _ = &mut control => { ending.cancel(); serve.await }
     };
     let _ = std::fs::remove_file(&path);
     drop(lock);
+    // The next worker can connect the runtime meanwhile.
+    crate::management::restarts_done().await;
     result
 }
