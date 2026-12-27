@@ -29,6 +29,19 @@ enum Command {
     },
 }
 
+/// Cancelled on SIGTERM or Ctrl-C.
+fn terminated() -> tokio_util::sync::CancellationToken {
+    let stop = tokio_util::sync::CancellationToken::new();
+    let signal = stop.clone();
+    tokio::spawn(async move {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("signal");
+        tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
+        signal.cancel();
+    });
+    stop
+}
+
 async fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.len() == 2 && args[1] == "--probe-machine" {
@@ -47,7 +60,7 @@ async fn run() -> Result<()> {
         && args[2] == "--state-dir"
         && args[4] == "--node-id"
     {
-        let config = if args.len() == 8 {
+        let mut config = if args.len() == 8 {
             if args[6] != "--options" || args[7].len() > 128 * 1024 {
                 return Err(Error::InvalidContract);
             }
@@ -55,6 +68,7 @@ async fn run() -> Result<()> {
         } else {
             trusted_shim::daemon::DaemonConfig::default()
         };
+        config.connector = Some(std::env::current_exe().map_err(|_| Error::Unavailable)?);
         // The daemon's journal is the node's account of its allocations: info by
         // default, RUST_LOG when set. Only --serve logs; the other modes answer on
         // stdout and are read by their caller.
@@ -67,20 +81,28 @@ async fn run() -> Result<()> {
             .with_writer(std::io::stderr)
             .with_ansi(false)
             .try_init();
-        let stop = tokio_util::sync::CancellationToken::new();
-        let signal = stop.clone();
-        tokio::spawn(async move {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    .expect("signal");
-            tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-            signal.cancel();
-        });
+        let stop = terminated();
         return trusted_shim::daemon::serve_configured(
             std::path::Path::new(&args[3]),
             args[5].clone(),
             config,
             stop,
+        )
+        .await;
+    }
+    // The daemon starts this for one allocation's connectors; see `connector`.
+    if args.len() == 9
+        && args[1] == "--connect"
+        && args[3] == "--state-dir"
+        && args[5] == "--node-id"
+        && args[7] == "--disks"
+    {
+        return trusted_shim::connector::run(
+            std::path::Path::new(&args[4]),
+            args[6].clone(),
+            &args[2],
+            serde_json::from_str(&args[8]).map_err(|_| Error::InvalidContract)?,
+            terminated(),
         )
         .await;
     }
@@ -115,15 +137,7 @@ async fn run() -> Result<()> {
             serde_json::json!({"cleaned":true})
         }
         Command::Network { execution, config } => {
-            let stop = tokio_util::sync::CancellationToken::new();
-            let signal = stop.clone();
-            tokio::spawn(async move {
-                let mut term =
-                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                        .expect("signal");
-                tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
-                signal.cancel();
-            });
+            let stop = terminated();
             trusted_shim::data_plane::serve(&driver, &execution, &config, stop).await?;
             serde_json::json!({"disconnected":true})
         }

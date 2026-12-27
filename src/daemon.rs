@@ -1,6 +1,7 @@
 //! Private, versioned node-to-runtime protocol. The daemon, not its clients,
 //! owns connector tasks. Losing a client never cancels an accepted operation.
 use crate::{
+    connector::Worker,
     contracts::ExecutionIdentity,
     data_plane::{self, NetworkConfig},
     docker::DockerDriver,
@@ -43,6 +44,10 @@ pub struct DaemonConfig {
     /// for disks is unsupported.
     #[serde(default)]
     pub disks: Option<crate::disk::DiskConfig>,
+    /// The runtime program, to run Docker allocations' connectors in processes that
+    /// outlive this daemon (see `connector`). Without it they run, and end, in it.
+    #[serde(skip)]
+    pub connector: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -160,6 +165,25 @@ struct NetworkTask {
     stop: CancellationToken,
     task: JoinHandle<Result<()>>,
     health: Arc<crate::openshell_data_plane::Health>,
+    /// It runs in a worker, which a stopping daemon leaves alone.
+    outlives: bool,
+}
+
+impl NetworkTask {
+    fn worker(record: Vec<u8>, worker: Worker) -> Self {
+        let stop = CancellationToken::new();
+        let asked = stop.clone();
+        Self {
+            record,
+            stop,
+            task: tokio::spawn(async move {
+                worker.wait(asked).await;
+                Ok(())
+            }),
+            health: Default::default(),
+            outlives: true,
+        }
+    }
 }
 
 struct Daemon {
@@ -172,6 +196,8 @@ struct Daemon {
     creations: Mutex<()>,
     networks_dir: PathBuf,
     networks: Mutex<HashMap<String, NetworkTask>>,
+    connector: Option<PathBuf>,
+    disks: Option<crate::disk::DiskConfig>,
 }
 
 fn network_key(execution: &ExecutionIdentity) -> Result<String> {
@@ -272,6 +298,19 @@ impl Daemon {
             task.stop.cancel();
             let _ = task.task.await;
         }
+        let program = self.connector.clone().filter(|_| record.driver.is_docker());
+        if program.is_some() {
+            if let Some(worker) = Worker::find(&self.networks_dir, &key).await {
+                if worker.serves(&bytes) {
+                    networks.insert(key, NetworkTask::worker(bytes, worker));
+                    return Ok(json!({"connected_worker": true}));
+                }
+                // It serves an earlier record of this allocation.
+                let stop = CancellationToken::new();
+                stop.cancel();
+                worker.wait(stop).await;
+            }
+        }
         match record.driver {
             DriverKind::Docker | DriverKind::Tee | DriverKind::TeeSimulation => {
                 if self
@@ -302,6 +341,20 @@ impl Daemon {
         file.persist(self.networks_dir.join(format!("{key}.json")))
             .map_err(|_| Error::Unavailable)?;
         self.sync_networks()?;
+        if let Some(program) = program {
+            let state = self.networks_dir.parent().ok_or(Error::InvalidContract)?;
+            let worker = Worker::start(
+                &program,
+                state,
+                &self.node_id,
+                self.disks.as_ref(),
+                &self.networks_dir,
+                &key,
+            )
+            .await?;
+            networks.insert(key, NetworkTask::worker(bytes, worker));
+            return Ok(json!({"connected_worker": true}));
+        }
         let stop = CancellationToken::new();
         let worker_stop = stop.clone();
         let health = Arc::new(crate::openshell_data_plane::Health::default());
@@ -337,6 +390,7 @@ impl Daemon {
                 stop,
                 task,
                 health,
+                outlives: false,
             },
         );
         Ok(json!({"connected_worker": true}))
@@ -357,6 +411,7 @@ impl Daemon {
             task.stop.cancel();
             let _ = task.task.await;
         }
+        crate::connector::forget(&self.networks_dir, &key);
         match std::fs::remove_file(self.networks_dir.join(format!("{key}.json"))) {
             Ok(()) => self.sync_networks(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -733,7 +788,8 @@ impl Daemon {
 }
 
 /// Independently supervised service, accessible only to the owning OS user.
-/// Shutdown closes connectors but never stops containers or releases allocations.
+/// Shutdown closes this process's connectors, but never stops containers or releases
+/// allocations; connectors in workers stay for the next daemon (`DaemonConfig::connector`).
 pub async fn serve(state: &Path, node_id: String, stop: CancellationToken) -> Result<()> {
     serve_configured(state, node_id, DaemonConfig::default(), stop).await
 }
@@ -878,6 +934,8 @@ pub async fn serve_configured(
         creations: Mutex::new(()),
         networks_dir,
         networks: Mutex::new(HashMap::new()),
+        connector: config.connector,
+        disks: config.disks,
     });
     daemon.recover().await?;
     let slots = Arc::new(Semaphore::new(32));
@@ -899,6 +957,9 @@ pub async fn serve_configured(
     // Finish accepted lifecycle operations before shutting down connectors.
     while requests.join_next().await.is_some() {}
     for (_, task) in daemon.networks.lock().await.drain() {
+        if task.outlives {
+            continue;
+        }
         task.stop.cancel();
         let _ = task.task.await;
     }

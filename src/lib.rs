@@ -14,6 +14,7 @@
 pub use openshell::access;
 pub mod admission;
 pub mod attestation;
+pub mod connector;
 pub mod daemon;
 pub mod data_plane;
 pub mod disk;

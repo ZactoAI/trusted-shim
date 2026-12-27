@@ -276,7 +276,7 @@ impl Op {
 }
 
 /// The node administrator's helper, from the daemon's `--options`.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DiskConfig {
     /// The installed `trusted-shim-disk`, which sudoers lets the shim's user
