@@ -1307,43 +1307,43 @@ mod tests {
     fn only_plain_https_to_an_exact_platform_host_skips_the_authority() {
         let action = || trusted_rail::action::Action {
             operation: "http.request".into(),
-            resource: "https://api.clawup.org/".into(),
+            resource: "https://api.zacto.ai/".into(),
             parameters: json!({}),
         };
-        let hosts = vec!["api.clawup.org".to_string(), "routerbase.com".to_string()];
+        let hosts = vec!["api.zacto.ai".to_string(), "routerbase.com".to_string()];
         let http = Typed::Http(action());
-        assert!(platform_pass(&hosts, &http, "https", "api.clawup.org", 443));
+        assert!(platform_pass(&hosts, &http, "https", "api.zacto.ai", 443));
         assert!(platform_pass(&hosts, &http, "HTTPS", "RouterBase.com", 443));
         // Money and refused requests to a platform host take their own paths.
         assert!(!platform_pass(
             &hosts,
             &Typed::Money(action()),
             "https",
-            "api.clawup.org",
+            "api.zacto.ai",
             443
         ));
         assert!(!platform_pass(
             &hosts,
             &Typed::Refused("mcp".into()),
             "https",
-            "api.clawup.org",
+            "api.zacto.ai",
             443
         ));
         // Exact hosts only, HTTPS on 443 only, and nothing without a list.
         for (scheme, host, port) in [
-            ("https", "sub.api.clawup.org", 443),
+            ("https", "sub.api.zacto.ai", 443),
             ("https", "clawup.org", 443),
-            ("https", "api.clawup.org.evil.com", 443),
+            ("https", "api.zacto.ai.evil.com", 443),
             ("https", "example.com", 443),
-            ("http", "api.clawup.org", 80),
-            ("https", "api.clawup.org", 8443),
+            ("http", "api.zacto.ai", 80),
+            ("https", "api.zacto.ai", 8443),
         ] {
             assert!(
                 !platform_pass(&hosts, &http, scheme, host, port),
                 "{host}:{port}"
             );
         }
-        assert!(!platform_pass(&[], &http, "https", "api.clawup.org", 443));
+        assert!(!platform_pass(&[], &http, "https", "api.zacto.ai", 443));
     }
 
     #[test]
