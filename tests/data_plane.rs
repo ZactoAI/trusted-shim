@@ -260,6 +260,7 @@ async fn runtime_network(chisel: bool, restarts: bool) {
         public_key_file: public,
         issuer: issuer.into(),
         tunnel_binary,
+        relays: vec![],
     };
     let driver =
         Arc::new(DockerDriver::new(temp.path().join("state"), "local-edge".into()).unwrap());
