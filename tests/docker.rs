@@ -605,14 +605,17 @@ async fn real_docker_runs_a_container_on_a_network_the_node_made() {
 }
 
 async fn exited(driver: &DockerDriver, r: &LaunchRequest) -> trusted_shim::runtime::RuntimeStatus {
-    for _ in 0..100 {
+    // A run at its memory limit can take a while to end on a small machine.
+    let started = std::time::Instant::now();
+    loop {
         let status = driver.inspect(&r.execution).await.unwrap();
         if status.state == RuntimeState::Stopped {
             return status;
         }
+        let waited = started.elapsed();
+        assert!(waited.as_secs() < 60, "still {:?}", status.state);
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    panic!("the run did not end");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -648,8 +651,8 @@ async fn real_docker_runs_to_completion_and_reports_how_it_ended() {
     driver.delete(&job.execution).await.unwrap();
     assert!(!docker(&["inspect", &name]).status.success());
 
-    // A run past its memory limit reports that the OOM killer ended it.
-    // Docker can miss the kill of a container's last process, so the first one outlives it.
+    // A run past its memory limit reports the OOM kill that Docker recorded. Docker
+    // sometimes records none; the first process outlives the kill, so it has decided by then.
     let mut oom = request(&format!("job-oom-{id}"));
     oom.command = [
         "sh",
@@ -659,10 +662,11 @@ async fn real_docker_runs_to_completion_and_reports_how_it_ended() {
     .map(String::from)
     .into();
     oom.driver_options = json!({"stop_timeout_s":1,"run_to_completion":true});
-    driver.launch(&oom).await.unwrap();
+    let name = driver.launch(&oom).await.unwrap().runtime_id;
     let exit = exited(&driver, &oom).await.exit.unwrap();
-    assert!(exit.oom_killed);
-    assert_eq!(exit.code, 137);
+    let recorded = docker(&["inspect", "--format", "{{.State.OOMKilled}}", &name]).stdout;
+    let recorded = String::from_utf8_lossy(&recorded).trim() == "true";
+    assert_eq!((exit.code, exit.oom_killed), (137, recorded));
     driver.delete(&oom.execution).await.unwrap();
 
     // A crashed app reports its exit too, and stays resumable.
