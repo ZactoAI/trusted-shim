@@ -373,6 +373,10 @@ async fn recovered_connection_takes_a_new_tunnel_helper_only() {
         .collect();
     assert_eq!(records.len(), 1);
     assert!(records[0].contains("new-helper"));
+    // So may the relays it keeps a tunnel to.
+    let mut both = network(&new, "fleet");
+    both["command"]["config"]["relays"] = json!(["a", "b"]);
+    assert_eq!(call(&socket, both).await, connected);
     // Any other change still belongs to another owner.
     assert!(call(&socket, network(&new, "other")).await["error"].is_string());
     stop.cancel();

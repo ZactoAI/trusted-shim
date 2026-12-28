@@ -93,6 +93,7 @@ uses only what a node advertises.
 | `runtime-daemon-v1` | The persistent `--serve` service |
 | `data-plane-v1` | Outbound service connections through the data relay |
 | `chisel-network-v1` | Connections can use an upstream Chisel client (`tunnel_binary`) |
+| `relay-members-v1` | `relays`: the names of relays that serve beside each other behind `relay_url`. Each service keeps a tunnel to every one, at `relay/NAME/` |
 | `runtime-management-v1` | The administrator `control` service: metadata, logs, exec, restart |
 | `single-use-ingress-v1` | Ingress rules with `single_use: true` |
 | `forward-headers-v1` | Ingress rules with `forward_headers`: the caller's own `x-` headers passed on to the application |
